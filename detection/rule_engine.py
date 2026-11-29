@@ -4,8 +4,20 @@ import ipaddress
 import os
 from typing import Any
 
-SUSPICIOUS_PROCESS_NAMES = {"xmrig", "minerd", "cpuminer", "phoenixminer", "nbminer", "lolminer", "teamredminer", "gminer", "t-rex", "trex"}
-COMMON_POOL_PORTS = {3333, 4444, 5555, 7777, 14444, 14433}
+SUSPICIOUS_PROCESS_NAMES = {
+    "xmrig", "minerd", "cpuminer", "phoenixminer", "nbminer",
+    "lolminer", "teamredminer", "gminer", "t-rex", "trex",
+    "srbminer-multi", "srbminer", "forge", "rgminer", "krig-miner", "krig",
+    "excavator", "bzminer", "rigel", "onezerominer", "wildrig", "nanominer", "bminer",
+}
+COMMON_POOL_PORTS = {
+    25, 1145, 1177, 1180, 1199, 1777, 1800, 2053, 3000, 3100, 3112,
+    3333, 3334, 3335, 3336, 3443, 4001, 4002, 4003, 4444, 4501, 4553,
+    5555, 6666, 6800, 7019, 7021, 7026, 7027, 7029, 7031, 7038, 7040,
+    7043, 7048, 7049, 7777, 8019, 8021, 8026, 8027, 8029, 8031, 8038,
+    8040, 8043, 8048, 8049, 8888, 9009, 9200, 9999, 13333, 14433,
+    14444, 20000, 33443, 55555, 57778,
+}
 CPU_HIGH_PERCENT = 80.0
 CPU_HIGH_STREAK = 5
 IDLE_SYSTEM_CPU_MAX = 20.0
@@ -224,10 +236,27 @@ def detect(snapshot: dict[str, Any], cpu_streaks: dict[Any, int] | None = None,
                     "match": "exact, case-insensitive, optional .exe suffix removed",
                 }})
         command_line_indicators = proc.get("command_line_indicators", [])
-        if isinstance(command_line_indicators, list) and "STRATUM_POOL_URI" in command_line_indicators:
-            score += 40
-            indicators.append({"rule_id": "MINING_STRATUM_COMMAND_LINE", "points": 40,
-                "details": {"matched_pattern": "stratum pool URI", "raw_command_line_logged": False}})
+        if isinstance(command_line_indicators, list):
+            high_confidence_cmdline = [
+                marker for marker in ("STRATUM_POOL_URI", "KNOWN_MINING_POOL_DOMAIN")
+                if marker in command_line_indicators
+            ]
+            if high_confidence_cmdline:
+                score += 40
+                indicators.append({"rule_id": "MINING_STRATUM_COMMAND_LINE", "points": 40,
+                    "details": {
+                        "matched_pattern": "stratum pool URI" if high_confidence_cmdline == ["STRATUM_POOL_URI"] else ",".join(high_confidence_cmdline),
+                        "matched_indicators": high_confidence_cmdline,
+                        "raw_command_line_logged": False,
+                    }})
+            elif "MINER_CLI_FLAGS" in command_line_indicators:
+                score += 20
+                indicators.append({"rule_id": "MINING_CLI_FLAG_COMBINATION", "points": 20,
+                    "details": {
+                        "matched_pattern": "pool and wallet/algorithm CLI flags",
+                        "matched_indicators": ["MINER_CLI_FLAGS"],
+                        "raw_command_line_logged": False,
+                    }})
 
         matches = []
         for conn in by_pid.get(pid, []) if pid is not None else []:
@@ -258,6 +287,28 @@ def detect(snapshot: dict[str, Any], cpu_streaks: dict[Any, int] | None = None,
                             "required_samples": PUBLIC_CONNECTION_STREAK,
                             "note": "Persistent public-IP traffic is common in legitimate software too."}})
 
+        rule_ids = {item["rule_id"] for item in indicators}
+        compute_rules = sorted(rule_ids & {
+            "SUSTAINED_HIGH_CPU",
+            "SUSTAINED_PROCESS_CPU_WHILE_SYSTEM_IDLE",
+            "SUSTAINED_GPU_ENGINE_ACTIVITY",
+        })
+        network_rules = sorted(rule_ids & {
+            "MINING_POOL_PORT",
+            "PERSISTENT_EXTERNAL_CONNECTION",
+        })
+        if compute_rules and network_rules:
+            score += 25
+            indicators.append({
+                "rule_id": "BEHAVIORAL_COMPUTE_AND_NETWORK_SYNERGY",
+                "points": 25,
+                "details": {
+                    "compute_indicators": compute_rules,
+                    "network_indicators": network_rules,
+                    "note": "Combined sustained compute load and active external/pool connection behavior.",
+                },
+            })
+
         if indicators:
             score = min(score, 100)
             if score >= 60:
@@ -275,7 +326,6 @@ def detect(snapshot: dict[str, Any], cpu_streaks: dict[Any, int] | None = None,
 
 def format_alert(alert: dict[str, Any]) -> str:
     rules = ",".join(item["rule_id"] for item in alert.get("indicators", []))
-    return (f"[{alert['severity'].upper()}] score={alert.get('score', 0)} "
-            f"rules={rules} | "
-            f"host={alert['hostname']} pid={alert['pid']} "
-            f"process={alert['process_name']} | {alert['message']}")
+    return (f"[{alert['severity'].upper()}] PID={alert['pid']} "
+            f"{alert['process_name']} | score={alert.get('score', 0)} | "
+            f"rules={rules}")

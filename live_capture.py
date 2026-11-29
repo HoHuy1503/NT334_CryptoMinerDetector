@@ -1,19 +1,67 @@
 """Record one local interface and store J48 results in PCAPNG section comments."""
 import csv
 import io
+import ipaddress
 import os
 from pathlib import Path
 import shutil
 import signal
+import socket
 import struct
 import subprocess
 import sys
 import threading
 from datetime import datetime
 
+try:
+    import psutil
+except ImportError:
+    psutil = None
+
 from pcap_panel import EVIDENCE, FIELDS, ROOT, analyze
 
 DUMPCAP = shutil.which("dumpcap") or r"C:\Program Files\Wireshark\dumpcap.exe"
+TSHARK = shutil.which("tshark") or r"C:\Program Files\Wireshark\tshark.exe"
+
+
+def local_host_capture_filter(adapter_label=None):
+    """Build a BPF capture filter that only captures unicast traffic of this machine."""
+    ips = set()
+    if psutil is not None:
+        try:
+            addrs_by_nic = psutil.net_if_addrs()
+            target_nics = (
+                [addrs_by_nic[adapter_label]]
+                if adapter_label and adapter_label in addrs_by_nic
+                else list(addrs_by_nic.values())
+            )
+            for snics in target_nics:
+                for snic in snics:
+                    raw = str(snic.address or "").split("%", 1)[0]
+                    try:
+                        addr = ipaddress.ip_address(raw)
+                    except ValueError:
+                        continue
+                    if not (addr.is_loopback or addr.is_multicast or addr.is_unspecified or addr.is_link_local):
+                        ips.add(str(addr))
+        except Exception:
+            pass
+    if not ips:
+        try:
+            for info in socket.getaddrinfo(socket.gethostname(), None):
+                raw = str(info[4][0]).split("%", 1)[0]
+                try:
+                    addr = ipaddress.ip_address(raw)
+                except ValueError:
+                    continue
+                if not (addr.is_loopback or addr.is_multicast or addr.is_unspecified or addr.is_link_local):
+                    ips.add(str(addr))
+        except OSError:
+            pass
+    if not ips:
+        return "not broadcast and not multicast"
+    host_clauses = " or ".join(f"host {ip}" for ip in sorted(ips))
+    return f"({host_clauses}) and not broadcast and not multicast"
 
 
 def interfaces():
@@ -56,7 +104,8 @@ def record(interface, path, stop):
 
 def helper(interface, path):
     signal.signal(signal.SIGBREAK, lambda *_: None)
-    proc = subprocess.Popen([DUMPCAP, "-q", "-p", "-i", interface, "-w", path],
+    bpf = local_host_capture_filter()
+    proc = subprocess.Popen([DUMPCAP, "-q", "-p", "-f", bpf, "-i", interface, "-w", path],
                             stdin=subprocess.DEVNULL)
     def stop_on_eof():
         sys.stdin.buffer.read()
@@ -125,6 +174,81 @@ def session(interface, stop, emit, monitor_done=None):
         emit("info", f"Lỗi thu hoặc phân tích tại {path}: {exc}")
     except SystemExit as exc:
         emit("info", f"Lỗi đọc bản ghi {path}: {exc}")
+
+
+def sniff_live(interface, pcap_path, stop, on_packet, on_done, adapter_label=None):
+    """Stream live packets from this host only (-p + host BPF filter) using tshark."""
+    since = datetime.now().astimezone()
+    pcap_path.parent.mkdir(parents=True, exist_ok=True)
+    bpf = local_host_capture_filter(adapter_label)
+    cmd = [
+        TSHARK, "-l", "-n", "-P", "-p", "-f", bpf, "-i", interface, "-w", str(pcap_path),
+        "-T", "fields", "-E", "occurrence=f", "-E", "separator=\t",
+        "-e", "frame.number",
+        "-e", "frame.time_relative",
+        "-e", "ip.src",
+        "-e", "ipv6.src",
+        "-e", "ip.dst",
+        "-e", "ipv6.dst",
+        "-e", "tcp.srcport",
+        "-e", "udp.srcport",
+        "-e", "tcp.dstport",
+        "-e", "udp.dstport",
+        "-e", "_ws.col.Protocol",
+        "-e", "frame.len",
+        "-e", "_ws.col.Info",
+    ]
+    startup = subprocess.STARTUPINFO()
+    startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    proc = None
+    error_message = None
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            startupinfo=startup,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+
+        def watch_stop():
+            stop.wait()
+            if proc.poll() is None:
+                proc.terminate()
+
+        threading.Thread(target=watch_stop, daemon=True).start()
+        for line in proc.stdout:
+            if stop.is_set():
+                break
+            parts = line.rstrip("\r\n").split("\t")
+            if len(parts) < 13:
+                parts.extend([""] * (13 - len(parts)))
+            no, rel_time, ip4_s, ip6_s, ip4_d, ip6_d, tcp_sp, udp_sp, tcp_dp, udp_dp, proto, length, info = parts[:13]
+            src_ip = ip4_s or ip6_s or "—"
+            dst_ip = ip4_d or ip6_d or "—"
+            sport = tcp_sp or udp_sp
+            dport = tcp_dp or udp_dp
+            src = f"{src_ip}:{sport}" if sport else src_ip
+            dst = f"{dst_ip}:{dport}" if dport else dst_ip
+            try:
+                t_fmt = f"{float(rel_time):.4f}"
+            except ValueError:
+                t_fmt = rel_time or "0.0000"
+            on_packet((no or "?", t_fmt, src, dst, proto or "RAW", length or "0", info or ""))
+        proc.wait(timeout=3)
+        if proc.returncode and not stop.is_set():
+            err = proc.stderr.read().strip() if proc.stderr else ""
+            error_message = err[-500:] or f"TShark dừng với mã {proc.returncode}"
+    except Exception as exc:
+        error_message = str(exc)
+    finally:
+        if proc and proc.poll() is None:
+            proc.kill()
+        on_done(pcap_path, since, error_message)
 
 
 if __name__ == "__main__":

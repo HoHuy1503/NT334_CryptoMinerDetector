@@ -36,8 +36,53 @@ def safe_value(func, default=None):
 
 
 MINER_COMMAND_LINE_MARKERS = {
-    "STRATUM_POOL_URI": ("stratum+tcp://", "stratum+ssl://", "stratum+tls://", "stratum://"),
+    "STRATUM_POOL_URI": (
+        "stratum+tcp://",
+        "stratum+ssl://",
+        "stratum+tls://",
+        "stratum+http://",
+        "stratum+https://",
+        "stratum1+tcp://",
+        "stratum1+ssl://",
+        "stratum2+tcp://",
+        "stratum2+ssl://",
+        "stratum://",
+    ),
+    "KNOWN_MINING_POOL_DOMAIN": (
+        "kryptex.network",
+        "nicehash.com",
+        "poolbinance.com",
+        "binance.com:8888",
+        "binance.com:3333",
+        "binance.com:1800",
+        "binance.com:443",
+        "emcd.io",
+        "emcd.pool",
+        "antpool.com",
+        "mining-dutch.nl",
+        "braiins.com",
+        "slushpool.com",
+    ),
 }
+
+MINER_CLI_FLAG_GROUPS = (
+    ("--pool", "-o", "--url", "--stratum", "-s"),
+    ("--wallet", "-u", "--user", "--userpass"),
+    ("--algorithm", "--algo", "-a", "--coin"),
+)
+
+
+def _has_miner_cli_flags(command_parts):
+    tokens = {
+        str(part).strip().casefold().split("=", 1)[0]
+        for part in command_parts
+        if str(part).strip().startswith("-")
+    }
+    has_pool_flag = any(flag in tokens for flag in MINER_CLI_FLAG_GROUPS[0])
+    has_wallet_or_algo = any(
+        flag in tokens for flag in (*MINER_CLI_FLAG_GROUPS[1], *MINER_CLI_FLAG_GROUPS[2])
+    )
+    return has_pool_flag and has_wallet_or_algo
 
 
 def get_command_line_indicators(proc):
@@ -45,11 +90,14 @@ def get_command_line_indicators(proc):
     if not isinstance(command_parts, (list, tuple)):
         return []
     command_text = " ".join(str(part) for part in command_parts).casefold()
-    return [
+    indicators = [
         indicator
         for indicator, markers in MINER_COMMAND_LINE_MARKERS.items()
         if any(marker in command_text for marker in markers)
     ]
+    if _has_miner_cli_flags(command_parts):
+        indicators.append("MINER_CLI_FLAGS")
+    return indicators
 
 
 def collect_gpu_usage_by_pid():
@@ -169,15 +217,16 @@ def main(stop_event=None, event_callback=None):
             print(payload)
 
     os.makedirs(OUTPUT_DIR, exist_ok=True)
-    emit("info", "=== CryptoMiner Detector ===")
-    emit("info", f"OS: {os.name} | Host: {socket.gethostname()}")
-    emit("info", f"Snapshot log: {OUTPUT_FILE} | Alerts: {ALERT_FILE}")
-    emit("info", f"Sampling interval: {INTERVAL} seconds")
-    emit("info", "MalwareBazaar: " + ("enabled" if THREAT_INTEL.enabled else "disabled"))
+    emit(
+        "info",
+        f"[INIT] host={socket.gethostname()} os={os.name} interval={INTERVAL}s "
+        f"ti={'on' if THREAT_INTEL.enabled else 'off'}",
+    )
 
     psutil.cpu_percent(interval=None)
     for proc in psutil.process_iter():
         safe_value(proc.cpu_percent)
+    tracked_alerts = {}
 
     try:
         while not stopping():
@@ -237,10 +286,26 @@ def main(stop_event=None, event_callback=None):
                 formatted = format_alert(alert)
                 if stopping():
                     break
-                emit("alert", {"formatted": formatted, "alert": alert})
-                write_jsonl(ALERT_FILE, {"event_type": "detection_alert", **alert})
-                SESSION["alerts"] += 1
-                SESSION[alert["severity"]] += 1
+                identity = (
+                    alert.get("hostname"),
+                    alert.get("pid"),
+                    alert.get("process_created_at") or alert.get("process_name"),
+                )
+                prev_score = tracked_alerts.get(identity)
+                cur_score = alert.get("score", 0)
+                score_changed = prev_score != cur_score
+                tracked_alerts[identity] = cur_score
+                emit("alert", {
+                    "formatted": formatted,
+                    "alert": alert,
+                    "identity": identity,
+                    "prev_score": prev_score,
+                    "score_changed": score_changed,
+                })
+                if score_changed:
+                    write_jsonl(ALERT_FILE, {"event_type": "detection_alert", **alert})
+                    SESSION["alerts"] += 1
+                    SESSION[alert["severity"]] += 1
 
             if stopping():
                 break
