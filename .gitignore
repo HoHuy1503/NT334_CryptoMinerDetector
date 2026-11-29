@@ -1,13 +1,14 @@
+/target/
+**/target/
+/data/
+**/data/
+*.pcap
+*.pcapng
+*.cap
+*.jsonl
+*.tmp
+__pycache__/
 .venv/
 venv/
-__pycache__/
-*.py[cod]
-
-# Log và báo cáo có thể chứa thông tin máy/người dùng
-data/
-
-# Bí mật và cấu hình riêng
-.env
-.env.*
-!.env.example
-*.key
+weka-data/
+weka-jars/
