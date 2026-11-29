@@ -48,7 +48,7 @@ Trên Windows, bạn có thể chạy trực tiếp file `.exe` của bản Rust
 ### Cách 1: Chạy trực tiếp file `.exe` đã biên dịch
 Chạy thẳng file thực thi tại:
 ```cmd
-CryptoMinerDetector\target\release\crypto_miner_detector.exe
+app\crypto_miner_detector.exe
 ```
 Hoặc sử dụng các chế độ dòng lệnh (CLI) tích hợp sẵn trong cùng file `.exe`:
 ```cmd
