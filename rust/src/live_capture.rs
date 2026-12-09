@@ -7,11 +7,13 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
+use std::time::Duration;
 
 use chrono::{DateTime, Local};
 use sysinfo::Networks;
 
 use crate::models::{FlowTripletResult, LivePacketRow};
+use crate::traffic_forensics::CAPTURE_COMMENT;
 
 pub fn find_dumpcap() -> PathBuf {
     let default = PathBuf::from(r"C:\Program Files\Wireshark\dumpcap.exe");
@@ -74,6 +76,9 @@ pub fn list_interfaces() -> Vec<(String, String)> {
 
 /// Build a BPF capture filter that only captures unicast traffic of this local machine.
 pub fn local_host_capture_filter(adapter_label: Option<&str>) -> String {
+    if adapter_label.is_some_and(|label| label.eq_ignore_ascii_case("loopback") || label == "lo") {
+        return "host 127.0.0.1 or host ::1".to_string();
+    }
     let networks = Networks::new_with_refreshed_list();
     let mut ips = BTreeSet::new();
 
@@ -126,6 +131,90 @@ fn is_usable_local_unicast(addr: &IpAddr) -> bool {
     }
 }
 
+#[cfg(windows)]
+fn capture_command(args: &[&str]) -> std::io::Result<Command> {
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::System::Threading::CREATE_NEW_CONSOLE;
+
+    let exe = std::env::current_exe()?;
+    #[cfg(test)]
+    let exe = exe.ancestors().skip(1)
+        .map(|dir| dir.join("crypto_miner_detector.exe"))
+        .find(|path| path.is_file())
+        .ok_or_else(|| std::io::Error::other("Build the executable before running the live test"))?;
+    let mut command = Command::new(exe);
+    command.arg("--capture-helper").args(args)
+        .stdin(Stdio::piped()).creation_flags(CREATE_NEW_CONSOLE);
+    Ok(command)
+}
+
+#[cfg(not(windows))]
+fn capture_command(args: &[&str]) -> std::io::Result<Command> {
+    let mut command = Command::new(find_tshark());
+    command.args(args).stdin(Stdio::null());
+    Ok(command)
+}
+
+#[cfg(windows)]
+pub(crate) fn capture_helper(args: &[String]) -> std::io::Result<()> {
+    use std::io;
+    use std::sync::mpsc;
+    use std::time::Instant;
+    use windows_sys::Win32::System::Console::{
+        GenerateConsoleCtrlEvent, GetConsoleProcessList, GetConsoleWindow, SetConsoleCtrlHandler,
+        CTRL_BREAK_EVENT,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
+
+    unsafe extern "system" fn handle_break(event: u32) -> i32 {
+        i32::from(event == CTRL_BREAK_EVENT)
+    }
+
+    // The helper's console isolates the stop event from the UI and the user's terminal.
+    unsafe {
+        let mut console_pid = 0;
+        if GetConsoleProcessList(&mut console_pid, 1) != 1 || console_pid != std::process::id() {
+            return Err(io::Error::other("Tiến trình bắt gói cần console riêng"));
+        }
+        ShowWindow(GetConsoleWindow(), SW_HIDE);
+        if SetConsoleCtrlHandler(Some(handle_break), 1) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    let mut tshark = Command::new(find_tshark()).args(args).stdin(Stdio::null()).spawn()?;
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = io::copy(&mut io::stdin().lock(), &mut io::sink());
+        let _ = sender.send(());
+    });
+    let mut deadline = None;
+    loop {
+        if let Some(status) = tshark.try_wait()? {
+            return if status.success() {
+                Ok(())
+            } else {
+                Err(io::Error::other(format!("TShark kết thúc với mã {status}")))
+            };
+        }
+        if let Some(until) = deadline {
+            if Instant::now() >= until {
+                let _ = tshark.kill();
+                let _ = tshark.wait();
+                return Err(io::Error::other("TShark không phản hồi khi dừng bắt gói"));
+            }
+            thread::sleep(Duration::from_millis(50));
+        } else if receiver.recv_timeout(Duration::from_millis(50)).is_ok() {
+            if unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, 0) } == 0 {
+                let error = io::Error::last_os_error();
+                let _ = tshark.kill();
+                let _ = tshark.wait();
+                return Err(error);
+            }
+            deadline = Some(Instant::now() + Duration::from_secs(8));
+        }
+    }
+}
+
 pub fn sniff_live<F, D>(
     interface: String,
     adapter_label: Option<String>,
@@ -143,8 +232,8 @@ pub fn sniff_live<F, D>(
     }
     let bpf = local_host_capture_filter(adapter_label.as_deref());
 
-    let mut cmd = Command::new(find_tshark());
-    cmd.args([
+    let pcap_name = pcap_path.to_string_lossy();
+    let args = [
         "-l",
         "-n",
         "-P",
@@ -154,7 +243,7 @@ pub fn sniff_live<F, D>(
         "-i",
         &interface,
         "-w",
-        &pcap_path.to_string_lossy(),
+        &pcap_name,
         "-T",
         "fields",
         "-E",
@@ -187,19 +276,11 @@ pub fn sniff_live<F, D>(
         "frame.len",
         "-e",
         "_ws.col.Info",
-    ])
-    .stdin(Stdio::null())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
+    ];
 
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-
-    let mut child = match cmd.spawn() {
+    let mut child = match capture_command(&args).and_then(|mut cmd| {
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()
+    }) {
         Ok(c) => c,
         Err(err) => {
             on_done(
@@ -227,10 +308,10 @@ pub fn sniff_live<F, D>(
         if let Some(out) = stdout {
             let reader = BufReader::new(out);
             for line in reader.lines() {
-                if stop_reader.load(Ordering::Relaxed) {
-                    break;
-                }
                 let Ok(text) = line else { break };
+                if stop_reader.load(Ordering::Relaxed) {
+                    continue;
+                }
                 let parts: Vec<&str> = text.split('\t').collect();
                 let get = |idx: usize| parts.get(idx).copied().unwrap_or("");
                 let no = get(0).parse::<u64>().unwrap_or(0);
@@ -283,32 +364,27 @@ pub fn sniff_live<F, D>(
     });
 
     while !stop.load(Ordering::Relaxed) {
-        if let Ok(Some(_)) = child.try_wait() {
+        if !matches!(child.try_wait(), Ok(None)) {
             break;
         }
-        thread::sleep(std::time::Duration::from_millis(120));
+        thread::sleep(Duration::from_millis(120));
     }
 
-    if stop.load(Ordering::Relaxed) {
+    let forced_stop = stop.load(Ordering::Relaxed) && child.stdin.is_none();
+    if forced_stop {
         let _ = child.kill();
     }
+    drop(child.stdin.take());
     let status = child.wait();
     let _ = reader_handle.join();
     let stderr_text = stderr_handle.join().unwrap_or_default();
 
-    let mut error_msg = None;
-    if !stop.load(Ordering::Relaxed) {
-        if let Ok(st) = status {
-            if !st.success() {
-                let detail = stderr_text.trim();
-                if detail.is_empty() {
-                    error_msg = Some(format!("TShark kết thúc với mã: {}", st));
-                } else {
-                    error_msg = Some(detail.lines().last().unwrap_or(detail).to_string());
-                }
-            }
-        }
-    }
+    let error_msg = match status {
+        Ok(status) if status.success() || forced_stop => None,
+        Ok(status) => Some(stderr_text.lines().rev().find(|line| !line.trim().is_empty())
+            .map(str::to_string).unwrap_or_else(|| format!("TShark kết thúc với mã: {status}"))),
+        Err(err) => Some(err.to_string()),
+    };
 
     on_done(pcap_path, since, error_msg);
 }
@@ -381,7 +457,7 @@ pub fn annotate_pcapng(path: &Path, rows: &[FlowTripletResult]) -> Result<(), St
         wtr.flush().map_err(|e| e.to_string())?;
     }
     let text = format!(
-        "CryptoMinerDetector J48\n{}",
+        "{CAPTURE_COMMENT}{}",
         String::from_utf8_lossy(&csv_buf)
     );
 

@@ -34,6 +34,18 @@ LOW_REPUTATION_PATHS = ("\\appdata\\local\\temp\\", "\\appdata\\roaming\\",
                         "\\windows\\temp\\", "\\users\\public\\")
 
 
+EVIDENCE_GROUP = {
+    "SUSTAINED_HIGH_CPU": "compute",
+    "SUSTAINED_PROCESS_CPU_WHILE_SYSTEM_IDLE": "compute",
+    "SUSTAINED_GPU_ENGINE_ACTIVITY": "compute",
+    "MINING_POOL_PORT": "network",
+    "PERSISTENT_EXTERNAL_CONNECTION": "network",
+    "MINER_PROCESS_NAME": "identity_or_config",
+    "MINING_STRATUM_COMMAND_LINE": "identity_or_config",
+    "MINING_CLI_FLAG_COMBINATION": "identity_or_config",
+}
+
+
 def _get_port(address: Any) -> int | None:
     if not isinstance(address, str) or not address:
         return None
@@ -165,7 +177,6 @@ def detect(snapshot: dict[str, Any], cpu_streaks: dict[Any, int] | None = None,
                   "process_created_at": proc.get("create_time"), "executable_path": exe}
 
         indicators = []
-        score = 0
 
         if cpu_streaks is not None and identity is not None:
             if cpu_percent >= CPU_HIGH_PERCENT:
@@ -173,8 +184,7 @@ def detect(snapshot: dict[str, Any], cpu_streaks: dict[Any, int] | None = None,
             else:
                 cpu_streaks.pop(identity, None)
             if cpu_streaks.get(identity, 0) >= CPU_HIGH_STREAK:
-                score += 25
-                indicators.append({"rule_id": "SUSTAINED_HIGH_CPU", "points": 25,
+                indicators.append({"rule_id": "SUSTAINED_HIGH_CPU", "points": 0,
                     "details": {"cpu_percent": cpu_percent,
                                 "consecutive_samples": cpu_streaks[identity],
                                 "threshold_percent": CPU_HIGH_PERCENT,
@@ -191,8 +201,7 @@ def detect(snapshot: dict[str, Any], cpu_streaks: dict[Any, int] | None = None,
             else:
                 idle_cpu_streaks.pop(identity, None)
             if idle_cpu_streaks.get(identity, 0) >= IDLE_CPU_REQUIRED_SAMPLES:
-                score += 20
-                indicators.append({"rule_id": "SUSTAINED_PROCESS_CPU_WHILE_SYSTEM_IDLE", "points": 20,
+                indicators.append({"rule_id": "SUSTAINED_PROCESS_CPU_WHILE_SYSTEM_IDLE", "points": 0,
                     "details": {"process_cpu_percent": cpu_percent, "system_cpu_percent": system_cpu,
                                 "consecutive_samples": idle_cpu_streaks[identity],
                                 "required_samples": IDLE_CPU_REQUIRED_SAMPLES}})
@@ -207,8 +216,7 @@ def detect(snapshot: dict[str, Any], cpu_streaks: dict[Any, int] | None = None,
             else:
                 gpu_streaks.pop(identity, None)
             if gpu_streaks.get(identity, 0) >= GPU_HIGH_REQUIRED_SAMPLES:
-                score += 20
-                indicators.append({"rule_id": "SUSTAINED_GPU_ENGINE_ACTIVITY", "points": 20,
+                indicators.append({"rule_id": "SUSTAINED_GPU_ENGINE_ACTIVITY", "points": 0,
                     "details": {"gpu_engine_percent": gpu_percent,
                                 "gpu_engine_type": proc.get("gpu_engine_type"),
                                 "consecutive_samples": gpu_streaks[identity],
@@ -218,8 +226,7 @@ def detect(snapshot: dict[str, Any], cpu_streaks: dict[Any, int] | None = None,
         normalized_exe = exe.replace("/", "\\").casefold()
         path_markers = [marker for marker in LOW_REPUTATION_PATHS if marker in normalized_exe]
         if path_markers:
-            score += 15
-            indicators.append({"rule_id": "EXECUTABLE_IN_USER_TEMP_LOCATION", "points": 15,
+            indicators.append({"rule_id": "EXECUTABLE_IN_USER_TEMP_LOCATION", "points": 0,
                 "details": {"executable_path": exe, "matched_location_patterns": path_markers,
                             "note": "Location is an investigation hint, not proof of maliciousness."}})
 
@@ -228,8 +235,7 @@ def detect(snapshot: dict[str, Any], cpu_streaks: dict[Any, int] | None = None,
             normalized_name = normalized_name[:-4]
 
         if normalized_name in SUSPICIOUS_PROCESS_NAMES:
-            score += 60
-            indicators.append({"rule_id": "MINER_PROCESS_NAME", "points": 60,
+            indicators.append({"rule_id": "MINER_PROCESS_NAME", "points": 0,
                 "details": {
                     "matched_name": name,
                     "normalized_name": normalized_name,
@@ -242,16 +248,14 @@ def detect(snapshot: dict[str, Any], cpu_streaks: dict[Any, int] | None = None,
                 if marker in command_line_indicators
             ]
             if high_confidence_cmdline:
-                score += 40
-                indicators.append({"rule_id": "MINING_STRATUM_COMMAND_LINE", "points": 40,
+                indicators.append({"rule_id": "MINING_STRATUM_COMMAND_LINE", "points": 0,
                     "details": {
                         "matched_pattern": "stratum pool URI" if high_confidence_cmdline == ["STRATUM_POOL_URI"] else ",".join(high_confidence_cmdline),
                         "matched_indicators": high_confidence_cmdline,
                         "raw_command_line_logged": False,
                     }})
             elif "MINER_CLI_FLAGS" in command_line_indicators:
-                score += 20
-                indicators.append({"rule_id": "MINING_CLI_FLAG_COMBINATION", "points": 20,
+                indicators.append({"rule_id": "MINING_CLI_FLAG_COMBINATION", "points": 0,
                     "details": {
                         "matched_pattern": "pool and wallet/algorithm CLI flags",
                         "matched_indicators": ["MINER_CLI_FLAGS"],
@@ -268,8 +272,7 @@ def detect(snapshot: dict[str, Any], cpu_streaks: dict[Any, int] | None = None,
                 matches.append({"remote_address": conn.get("remote_address"),
                                 "status": conn.get("status"), "matched_port": port})
         if matches:
-            score += 30
-            indicators.append({"rule_id": "MINING_POOL_PORT", "points": 30,
+            indicators.append({"rule_id": "MINING_POOL_PORT", "points": 0,
                 "details": {"connections": matches,
                             "matched_ports": sorted(COMMON_POOL_PORTS)}})
 
@@ -281,8 +284,7 @@ def detect(snapshot: dict[str, Any], cpu_streaks: dict[Any, int] | None = None,
                 if count >= PUBLIC_CONNECTION_STREAK
             ]
         if persistent_endpoints:
-            score += 15
-            indicators.append({"rule_id": "PERSISTENT_EXTERNAL_CONNECTION", "points": 15,
+            indicators.append({"rule_id": "PERSISTENT_EXTERNAL_CONNECTION", "points": 0,
                 "details": {"endpoints": persistent_endpoints,
                             "required_samples": PUBLIC_CONNECTION_STREAK,
                             "note": "Persistent public-IP traffic is common in legitimate software too."}})
@@ -298,10 +300,9 @@ def detect(snapshot: dict[str, Any], cpu_streaks: dict[Any, int] | None = None,
             "PERSISTENT_EXTERNAL_CONNECTION",
         })
         if compute_rules and network_rules:
-            score += 25
             indicators.append({
                 "rule_id": "BEHAVIORAL_COMPUTE_AND_NETWORK_SYNERGY",
-                "points": 25,
+                "points": 0,
                 "details": {
                     "compute_indicators": compute_rules,
                     "network_indicators": network_rules,
@@ -310,16 +311,23 @@ def detect(snapshot: dict[str, Any], cpu_streaks: dict[Any, int] | None = None,
             })
 
         if indicators:
-            score = min(score, 100)
-            if score >= 60:
+            # Each observed evidence family contributes at most one point.
+            seen = set()
+            for indicator in indicators:
+                group = EVIDENCE_GROUP.get(indicator["rule_id"])
+                if group and group not in seen:
+                    indicator["points"] = 1
+                    seen.add(group)
+            score = len(seen)
+            if score == 3:
                 severity = "high"
-            elif score >= 25:
+            elif score == 2:
                 severity = "medium"
             else:
                 severity = "low"
             alerts.append({**common, "rule_id": "PROCESS_RISK_SUMMARY",
                 "severity": severity, "score": score,
-                "message": "Điểm ưu tiên kiểm tra dựa trên các dấu hiệu bên dưới; đây không phải kết luận chắc chắn có miner.",
+                "message": "Số nhóm dấu hiệu quan sát được (0–3). Dùng để ưu tiên kiểm tra.",
                 "indicators": indicators})
     return alerts
 

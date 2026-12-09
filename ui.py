@@ -2,12 +2,11 @@
 import os
 from pathlib import Path
 import queue
-import shutil
 import tempfile
 import threading
 from datetime import datetime
 import tkinter as tk
-from tkinter import filedialog, font, messagebox, ttk
+from tkinter import font, messagebox, ttk
 
 from detection.trace import trace_text
 import live_capture
@@ -33,14 +32,14 @@ class DetectorApp:
         self.root.minsize(820, 560)
         self.events = queue.Queue()
         self.stop_event = None
-        self.worker = None
         self.traffic_stop_event = None
-        self.traffic_worker = None
+        self.pending_capture = None
+        self.capture_processing = False
+        self.closing = False
         self.traffic_window = None
         self.traffic_table = None
         self.traffic_status_var = None
         self.traffic_packet_count = 0
-        self.traffic_temp_pcap = None
         self.alert_count = 0
         self.alert_stats = {"HIGH": 0, "MEDIUM": 0, "LOW": 0}
         self.process_rows = {}
@@ -79,7 +78,7 @@ class DetectorApp:
         self.interface_ids = {}
         self.adapter.set("Đang tải card mạng…")
         self.start_button = ttk.Button(controls, text="Bắt đầu giám sát",
-                                       command=self.start_monitor)
+                                       command=self.start_monitor, state="disabled")
         self.start_button.pack(side="left")
         self.stop_button = ttk.Button(controls, text="Dừng", command=self.stop_monitor, state="disabled")
         self.stop_button.pack(side="left", padx=(8, 0))
@@ -209,12 +208,13 @@ class DetectorApp:
         self.log.configure(state="disabled")
 
     def toggle_traffic(self):
-        if self.traffic_worker and self.traffic_worker.is_alive():
-            self.stop_traffic_sniff()
+        if self.traffic_window and self.traffic_window.winfo_exists():
+            self.traffic_window.deiconify()
+            self.traffic_window.lift()
         else:
-            self.start_traffic_sniff()
+            self._create_traffic_window(self.adapter.get())
 
-    def start_traffic_sniff(self):
+    def start_traffic_sniff(self, stop):
         adapter = self.adapter.get()
         interface = self.interface_ids.get(adapter)
         if not interface:
@@ -223,42 +223,39 @@ class DetectorApp:
                 "Chưa có card mạng để bắt gói tin. Kiểm tra Npcap/Wireshark rồi thử lại.",
                 parent=self.root,
             )
-            return
+            return False
 
-        if self.traffic_window is None or not self.traffic_window.winfo_exists():
-            self._create_traffic_window(adapter)
-        else:
-            self.traffic_window.deiconify()
-            self.traffic_window.lift()
-            if self.traffic_table is not None:
-                self.traffic_table.delete(*self.traffic_table.get_children())
-
+        if self.traffic_window and self.traffic_window.winfo_exists():
+            self.traffic_table.delete(*self.traffic_table.get_children())
         self.traffic_packet_count = 0
-        self.traffic_stop_event = threading.Event()
+        self.traffic_stop_event = stop
         temp_dir = ROOT / "data" / "pcaps"
-        temp_dir.mkdir(parents=True, exist_ok=True)
-        self.traffic_temp_pcap = temp_dir / datetime.now().strftime("live_sniff_%Y%m%d_%H%M%S_%f.pcapng")
+        capture_path = temp_dir / datetime.now().strftime("session_%Y%m%d_%H%M%S_%f.pcapng")
 
-        bpf = live_capture.local_host_capture_filter(adapter)
-        self.traffic_button.configure(text="Tắt Traffic")
         self.adapter.configure(state="disabled")
         if self.traffic_status_var is not None:
-            self.traffic_status_var.set(f"Đang bắt gói của máy trên {adapter} [{bpf}]… (0 gói)")
-        self.append_log(f"[SNIFF:ON] interface='{adapter}' filter='{bpf}'")
+            self.traffic_status_var.set(f"Đang bắt gói trên {adapter}… (0 gói)")
+        self.append_log(f"[SNIFF:ON] interface='{adapter}'")
 
         def on_packet(pkt):
             self.events.put(("traffic_packet", pkt))
 
         def on_done(pcap_path, since, error_message):
+            stop.set()
             self.events.put(("traffic_done", (pcap_path, since, error_message)))
 
-        self.traffic_worker = threading.Thread(
-            target=live_capture.sniff_live,
-            args=(interface, self.traffic_temp_pcap, self.traffic_stop_event, on_packet, on_done, adapter),
+        def run():
+            try:
+                live_capture.sniff_live(interface, capture_path, stop, on_packet, on_done, adapter)
+            except Exception as exc:
+                on_done(capture_path, datetime.now().astimezone(), str(exc))
+
+        threading.Thread(
+            target=run,
             name="live-traffic-sniffer",
             daemon=True,
-        )
-        self.traffic_worker.start()
+        ).start()
+        return True
 
     def _create_traffic_window(self, adapter):
         win = tk.Toplevel(self.root)
@@ -270,7 +267,7 @@ class DetectorApp:
         top_bar.pack(fill="x")
         self.traffic_status_var = tk.StringVar(value=f"Chuẩn bị bắt gói trên {adapter}…")
         ttk.Label(top_bar, textvariable=self.traffic_status_var).pack(side="left")
-        ttk.Button(top_bar, text="Dừng & Lưu PCAP…", command=self.stop_traffic_sniff).pack(side="right")
+        ttk.Button(top_bar, text="Dừng & Lưu PCAPNG", command=self.stop_monitor).pack(side="right")
 
         table_frame = ttk.Frame(win, padding=(10, 0, 10, 10))
         table_frame.pack(fill="both", expand=True)
@@ -299,22 +296,10 @@ class DetectorApp:
         self.traffic_window = win
 
     def _on_traffic_window_close(self):
-        if self.traffic_worker and self.traffic_worker.is_alive():
-            self.stop_traffic_sniff(close_window=True)
-        elif self.traffic_window and self.traffic_window.winfo_exists():
-            self.traffic_window.destroy()
-
-    def stop_traffic_sniff(self, close_window=False):
-        self._close_traffic_after_stop = close_window
-        if self.traffic_stop_event and not self.traffic_stop_event.is_set():
-            if self.traffic_status_var is not None:
-                self.traffic_status_var.set("Đang dừng bắt gói…")
-            self.traffic_stop_event.set()
+        self.traffic_window.withdraw()
 
     def _handle_traffic_stopped(self, pcap_path, since, error_message):
-        self.traffic_button.configure(text="Hiện Traffic")
-        if not (self.worker and self.worker.is_alive()):
-            self.adapter.configure(state="readonly")
+        self.traffic_stop_event = None
         if error_message:
             self.append_log(f"[SNIFF:ERR] {error_message}")
         else:
@@ -322,55 +307,36 @@ class DetectorApp:
         if self.traffic_status_var is not None:
             self.traffic_status_var.set(f"Đã dừng bắt gói ({self.traffic_packet_count} gói).")
 
-        close_after = getattr(self, "_close_traffic_after_stop", False)
-        self._close_traffic_after_stop = False
-
         if pcap_path and Path(pcap_path).is_file() and Path(pcap_path).stat().st_size > 0:
-            parent_win = self.traffic_window if (self.traffic_window and self.traffic_window.winfo_exists()) else self.root
-            want_save = messagebox.askyesno(
-                "Lưu file PCAP",
-                f"Đã bắt được {self.traffic_packet_count} gói tin.\nBạn có muốn lưu file PCAP này không?",
-                parent=parent_win,
-            )
-            if want_save:
-                default_name = datetime.now().strftime("traffic_%Y%m%d_%H%M%S.pcapng")
-                dest = filedialog.asksaveasfilename(
-                    parent=parent_win,
-                    title="Lưu bản ghi PCAPNG",
-                    initialdir=str(ROOT / "data" / "pcaps"),
-                    initialfile=default_name,
-                    defaultextension=".pcapng",
-                    filetypes=[("PCAPNG", "*.pcapng"), ("PCAP", "*.pcap"), ("All Files", "*.*")],
-                )
-                if dest:
-                    dest_path = Path(dest)
-                    try:
-                        if dest_path.resolve() != Path(pcap_path).resolve():
-                            shutil.move(str(pcap_path), str(dest_path))
-                        self.append_log(f"[PCAP:SAVED] {dest_path}")
-                        self._analyze_saved_pcap(dest_path, since)
-                    except OSError as exc:
-                        messagebox.showerror("Lỗi lưu PCAP", str(exc), parent=parent_win)
-                else:
-                    Path(pcap_path).unlink(missing_ok=True)
-                    self.append_log("[PCAP:DISCARDED] Đã hủy lưu file.")
-            else:
-                Path(pcap_path).unlink(missing_ok=True)
-                self.append_log("[PCAP:DISCARDED] Không lưu file PCAP.")
-        elif pcap_path:
-            Path(pcap_path).unlink(missing_ok=True)
+            self.pending_capture = (Path(pcap_path), since)
+            self.append_log(f"[PCAP:SAVED] {pcap_path}")
+        self.finish_session()
 
-        if close_after and self.traffic_window and self.traffic_window.winfo_exists():
-            self.traffic_window.destroy()
+    def finish_session(self):
+        if self.stop_event is not None or self.traffic_stop_event is not None:
+            return
+        if self.pending_capture is not None:
+            path, since = self.pending_capture
+            self.pending_capture = None
+            self.capture_processing = True
+            self.status_var.set("Đang phân tích PCAPNG…")
+            self._analyze_saved_pcap(path, since)
+        elif not self.capture_processing:
+            self.adapter.configure(state="readonly")
+            self.start_button.configure(state="normal")
+            self.stop_button.configure(state="disabled")
+            self.status_var.set("Đã dừng")
 
     def _analyze_saved_pcap(self, dest_path, since):
         def run_j48():
             try:
-                rows = analyze(dest_path, ROOT / "data" / "system_events.jsonl", since)
+                rows = analyze(dest_path, Path(monitor.OUTPUT_FILE).resolve(), since)
                 live_capture.annotate(dest_path, rows)
                 self.events.put(("capture_result", (dest_path.name, rows)))
-            except Exception as exc:
+            except (Exception, SystemExit) as exc:
                 self.events.put(("info", f"[J48:SKIP] {dest_path.name}: {exc}"))
+            finally:
+                self.events.put(("capture_finished", None))
 
         threading.Thread(target=run_j48, daemon=True).start()
 
@@ -466,26 +432,26 @@ class DetectorApp:
             self.sort_rows(*self.active_sort)
 
     def start_monitor(self):
-        if self.worker and self.worker.is_alive():
+        if self.stop_event or self.traffic_stop_event or self.capture_processing:
             return
-        self.stop_event = threading.Event()
+        stop = threading.Event()
+        if not self.start_traffic_sniff(stop):
+            return
+        self.stop_event = stop
         self.start_button.configure(state="disabled")
         self.stop_button.configure(state="normal")
         self.status_var.set("Đang khởi động...")
 
         def run():
             try:
-                emit = lambda kind, payload: self.events.put((kind, payload))
-                try:
-                    monitor.main(self.stop_event, lambda k, v: emit(k, v) if k != "stopped" else None)
-                finally:
-                    self.stop_event.set()
-                    emit("stopped", "[STOP] Đã dừng giám sát tiến trình.")
+                monitor.main(stop, lambda k, v: self.events.put((k, v)) if k != "stopped" else None)
             except Exception as exc:
-                self.events.put(("error", f"[ERR] Không thể tiếp tục giám sát: {exc}"))
+                self.events.put(("info", f"[ERR] Không thể tiếp tục giám sát: {exc}"))
+            finally:
+                stop.set()
+                self.events.put(("stopped", "[STOP] Đã dừng giám sát tiến trình."))
 
-        self.worker = threading.Thread(target=run, name="detector-monitor", daemon=True)
-        self.worker.start()
+        threading.Thread(target=run, name="detector-monitor", daemon=True).start()
 
     def stop_monitor(self):
         if self.stop_event:
@@ -508,6 +474,7 @@ class DetectorApp:
                 self.adapter.set(preferred)
                 if payload:
                     self.traffic_button.configure(state="normal")
+                    self.start_button.configure(state="normal")
             elif kind == "info":
                 self.append_log(str(payload))
             elif kind == "status":
@@ -537,6 +504,9 @@ class DetectorApp:
                 name, rows = payload
                 self.capture_panel.display(name, rows)
                 self.append_log(f"[J48:DONE] file={name} triplets={len(rows)}")
+            elif kind == "capture_finished":
+                self.capture_processing = False
+                self.finish_session()
             elif kind == "alert":
                 alert = payload["alert"]
                 severity = alert.get("severity", "low").upper()
@@ -583,13 +553,12 @@ class DetectorApp:
                 if self.active_sort is None:
                     self.alerts.see(row_id)
                 self.upsert_alert_log(identity, alert, prev_score, score_changed, record["count"])
-            elif kind in {"stopped", "error"}:
+            elif kind == "stopped":
                 self.append_log(str(payload))
-                self.status_var.set("Đã dừng" if kind == "stopped" else "Có lỗi")
-                if not (self.traffic_worker and self.traffic_worker.is_alive()):
-                    self.adapter.configure(state="readonly")
-                self.start_button.configure(state="normal")
-                self.stop_button.configure(state="disabled")
+                self.stop_event = None
+                self.finish_session()
+            elif kind == "error":
+                self.append_log(str(payload))
         if alerts_changed:
             levels = {"HIGH": 0, "MEDIUM": 0, "LOW": 0}
             for process_record in self.process_rows.values():
@@ -602,18 +571,14 @@ class DetectorApp:
         self.root.after(80 if self.events.empty() else 10, self.process_events)
 
     def close(self):
-        if self.traffic_worker and self.traffic_worker.is_alive():
-            self.stop_traffic_sniff(close_window=True)
-        if self.worker and self.worker.is_alive():
-            self.stop_monitor()
-            self.root.after(250, self.close_when_stopped)
-        elif self.traffic_worker and self.traffic_worker.is_alive():
-            self.root.after(250, self.close_when_stopped)
-        else:
-            self.root.destroy()
+        if self.closing:
+            return
+        self.closing = True
+        self.stop_monitor()
+        self.close_when_stopped()
 
     def close_when_stopped(self):
-        if (self.worker and self.worker.is_alive()) or (self.traffic_worker and self.traffic_worker.is_alive()):
+        if self.stop_event or self.traffic_stop_event or self.capture_processing:
             self.root.after(250, self.close_when_stopped)
         else:
             self.root.destroy()

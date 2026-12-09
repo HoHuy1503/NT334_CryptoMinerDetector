@@ -1,151 +1,111 @@
 # CryptoMinerDetector
 
-Công cụ phát hiện hoạt động đào tiền mã hóa trái phép (*cryptojacking*) kết hợp **giám sát hành vi tiến trình thời gian thực (Host-based Rule Engine & Behavioral Synergy)** và **phân tích lưu lượng mạng (Live Packet Sniffing, Deep Packet Inspection & Cây quyết định J48)**.
+Đồ án NT334 phát hiện dấu hiệu đào tiền mã hóa bằng thống kê lưu lượng IPv4/TCP và hỗ trợ truy vết tiến trình trên Windows. Giao diện hiển thị nhãn J48 theo nhóm lưu lượng và cảnh báo tiến trình dựa trên dấu hiệu CPU, GPU, tệp thực thi và kết nối mạng.
 
-Dự án bao gồm 2 phiên bản hoạt động đồng nhất về tập luật và mô hình:
-- **Bản Native Windows (`CryptoMinerDetector/` - Rust)**: Đóng gói thành 1 file thực thi `.exe` độc lập, tích hợp sẵn giao diện Desktop (`eframe`/`egui`), Win32 Socket/GPU collector và bộ phân loại luồng mạng J48 + TLS SNI/Stratum DPI thuần Rust (không cần cài Python hay Java/Weka).
-- **Bản Python Đa nền tảng (Thư mục gốc `/`)**: Phù hợp để chạy trên **Linux** (CLI/GUI) hoặc huấn luyện lại mô hình Weka J48 từ bộ dữ liệu CSV/ARFF.
+| Phiên bản | Phân tích PCAP ngoại tuyến | Bắt gói trực tiếp trên Windows |
+| --- | --- | --- |
+| **Rust** | Đọc PCAP/PCAPNG và chạy cây J48 đã nhúng trực tiếp trong `.exe` | Wireshark/TShark, Dumpcap và Npcap |
+| **Python** | TShark trích xuất đặc trưng, Java/Weka 3.8.6 chạy tệp `traffic.model` | Wireshark/TShark, Dumpcap và Npcap |
 
----
+## Chạy trên Windows
 
-## 1. Cơ chế Phát hiện
+Chạy các lệnh trong **CMD tại thư mục gốc dự án** để ứng dụng tìm đúng thư mục `data`.
 
-### A. Giám sát hành vi tiến trình & Tập luật phân tầng (Chu kỳ 3 giây)
-Hệ thống chấm điểm rủi ro (`0 - 100`) dựa trên các dấu hiệu tĩnh và hành vi kéo dài theo chuỗi mẫu (`streaks`), tự động cập nhật nhật ký quản trị tại chỗ theo thời gian thực (chỉ sinh dòng log mới khi điểm số của tiến trình thay đổi):
+### Rust
 
-| Mã luật (`rule_id`) | Điểm | Điều kiện kích hoạt |
-| :--- | :---: | :--- |
-| `MINER_PROCESS_NAME` | **+60** | Tên tiến trình trùng khớp với các công cụ đào coin phổ biến (`xmrig`, `srbminer-multi`, `krig-miner`, `nbminer`, `lolminer`, `teamredminer`, `gminer`, `t-rex`, `forge`, `rgminer`, `excavator`, `bzminer`, `rigel`...). |
-| `THREAT_INTEL_HASH_MATCH` | **+60** | Mã băm SHA-256 của tệp thực thi trùng khớp mẫu mã độc đã biết trên **MalwareBazaar** (chạy nền khi cấu hình `MALWAREBAZAAR_AUTH_KEY`). |
-| `MINING_STRATUM_COMMAND_LINE` | **+40** | Tham số dòng lệnh chứa tiền tố `stratum://`, `stratum+tcp://`, `stratum+ssl://`, `stratum2+tcp://`... hoặc tên miền mặc định của các mỏ đào lớn (**Kryptex**, **NiceHash**, **Binance Pool**, **EMCD**, **AntPool**, **Mining-Dutch**, **Braiins Pool / SlushPool**). |
-| `MINING_POOL_PORT` | **+30** | Tiến trình có kết nối mạng đang hoạt động tới danh sách 59 cổng TCP/SSL mặc định của các mining pool (`3333`, `4444`, `5555`, `7019..7049`, `8019..8049`, `8888`, `9200`, `14444`, `33443`, `55555`...). |
-| `SUSTAINED_HIGH_CPU` | **+25** | Tiến trình chiếm $\ge 80\%$ CPU liên tiếp trong $\ge 5$ mẫu (~15 giây). |
-| `BEHAVIORAL_COMPUTE_AND_NETWORK_SYNERGY` | **+25** | **Cộng hưởng hành vi**: Kích hoạt khi tiến trình đồng thời vừa ngốn tài nguyên tính toán kéo dài (CPU hoặc GPU) vừa duy trì kết nối mạng ra ngoài / cổng pool. Giúp bắt giữ các miner ngụy trang tên file, giấu tham số và bọc TLS/SSL. |
-| `MINING_CLI_FLAG_COMBINATION` | **+20** | Tham số khởi chạy chứa tổ hợp cờ định cấu hình pool (`--pool`, `-o`, `--url`, `--stratum`) đi kèm cờ ví hoặc thuật toán (`--wallet`, `-u`, `--user`, `--algorithm`, `--algo`). |
-| `SUSTAINED_PROCESS_CPU_WHILE_SYSTEM_IDLE` | **+20** | Tiến trình chiếm $\ge 20\%$ CPU trong khi tổng tải toàn hệ thống $\le 20\%$ liên tiếp trong $\ge 10$ mẫu (~30 giây). |
-| `SUSTAINED_GPU_ENGINE_ACTIVITY` | **+20** | Tiến trình sử dụng $\ge 60\%$ GPU Engine (`Compute` / `3D`) liên tiếp trong $\ge 10$ mẫu (~30 giây). |
-| `EXECUTABLE_IN_USER_TEMP_LOCATION` | **+15** | Tệp thực thi chạy từ các thư mục tạm (`AppData\Local\Temp`, `AppData\Roaming`, `Windows\Temp`, `Users\Public`). |
-| `PERSISTENT_EXTERNAL_CONNECTION` | **+15** | Tiến trình giữ kết nối `ESTABLISHED` tới cùng một IP Public liên tiếp trong $\ge 10$ mẫu (~30 giây). |
+Mở bản dựng tại `app\crypto_miner_detector.exe`. Phân tích PCAP ngoại tuyến trên bản Rust hoạt động trực tiếp từ tệp thực thi. Cài Wireshark kèm Npcap nếu cần chọn card mạng và bắt gói.
 
-- **Phân loại mức độ cảnh báo**:
-  - `score >= 60`: **HIGH**
-  - `25 <= score < 60`: **MEDIUM**
-  - `score < 25`: **LOW**
-
-### B. Bắt gói trực tiếp (Live Traffic Sniffer) & Phân tích luồng mạng J48
-- **Live Traffic Sniffer (Theo yêu cầu)**: Chỉ bắt đầu thu gói khi người vận hành bấm **Hiện Traffic**. Tự động áp dụng bộ lọc BPF chỉ thu gói tin Unicast của chính máy đang chạy (`(host <local_ip>) and not broadcast and not multicast`) ở chế độ non-promiscuous (`-p`). Khi tắt, cho phép tùy chọn lưu hoặc hủy file `.pcapng`.
-- **Phân loại J48 & DPI**: Trích xuất 8 đặc trưng luồng IPv4/TCP theo bộ ba `(src, dst, dport)` (`ackpush_ratio, bpp, ppf, ppm, request_ratio, syn_ratio, rst_ratio, fin_ratio`), phân loại `miner`/`notminer` bằng cây quyết định **J48**, đồng thời trích xuất tên miền từ **TLS ClientHello SNI / HTTP Host**, kiểm tra cặp lệnh **`mining.notify` & `mining.submit`** ngược chiều và ánh xạ ngược về **PID**.
-
----
-
-## 2. Chạy trực tiếp trên Windows (Bản `.exe` / Rust Native)
-
-Trên Windows, bạn có thể chạy trực tiếp file `.exe` của bản Rust mà không cần cài đặt Python hay Java.
-
-### Yêu cầu trên Windows
-- Cài đặt **Wireshark / Npcap** (để hỗ trợ tính năng *Hiện Traffic* bắt gói trực tiếp qua card mạng).
-
-### Cách 1: Chạy trực tiếp file `.exe` đã biên dịch
-Chạy thẳng file thực thi tại:
 ```cmd
 app\crypto_miner_detector.exe
+app\crypto_miner_detector.exe --analyze-pcap "data\pcaps\cgminer.g0.pcapng"
 ```
-Hoặc sử dụng các chế độ dòng lệnh (CLI) tích hợp sẵn trong cùng file `.exe`:
+
+Tải bản ghi mẫu từ NESFIT hoặc thay đường dẫn mẫu bằng PCAP/PCAPNG có trên máy. [PCAP gốc từ NESFIT](https://github.com/nesfit/DI-cryptominingdetection/tree/master/PCAPs) Các lệnh dòng lệnh khác gồm `--headless` để giám sát tiến trình, `--inspect-pid <PID>` để tra snapshot và `--review-logs` để tóm tắt nhật ký. Dùng `--help` để xem cú pháp.
+
+Để biên dịch lại, chuẩn bị bộ công cụ Rust và trình liên kết phù hợp với mục tiêu Windows.
+
 ```cmd
-:: Chạy giám sát trên giao diện Console (Headless)
-crypto_miner_detector.exe --headless
-
-:: Phân tích trực tiếp file PCAP/PCAPNG bằng J48 + DPI (xuất CSV)
-crypto_miner_detector.exe --analyze-pcap traffic.pcapng
-
-:: Tra cứu thông tin chi tiết một PID từ snapshot gần nhất
-crypto_miner_detector.exe --inspect-pid 1234
-
-:: Kiểm tra tính toàn vẹn và thống kê nhật ký JSONL
-crypto_miner_detector.exe --review-logs
+cargo build --release --locked --manifest-path rust\Cargo.toml
+rust\target\release\crypto_miner_detector.exe
 ```
 
-### Cách 2: Tự biên dịch từ mã nguồn Rust
-Nếu muốn tự build lại file `.exe` từ thư mục `CryptoMinerDetector`:
+### Python
+
 ```cmd
-cd CryptoMinerDetector
-cargo run --release
+py -m venv .venv
+.venv\Scripts\python.exe -m pip install -r requirements.txt
+.venv\Scripts\python.exe ui.py
 ```
 
----
+Để chỉ giám sát tiến trình trong dòng lệnh, chạy `.venv\Scripts\python.exe main.py`. Để phân tích lưu lượng, cài Wireshark/TShark và Java, rồi chuẩn bị Weka và tệp mô hình. [Dựng và kiểm tra mô hình](#dựng-và-kiểm-tra-mô-hình)
 
-## 3. Cài đặt và Chạy trên Linux (Bản Python)
+Trên Ubuntu/Debian có môi trường desktop, bản Python dùng các gói `python3-venv`, `python3-tk`, `tshark` và Java. Tạo môi trường bằng `python3 -m venv .venv`, rồi dùng `.venv/bin/python` với các lệnh tương ứng. Bắt gói cần quyền sử dụng Dumpcap. Kịch bản GPU, truy vết NTFS và kiểm thử tích hợp trong đồ án tập trung vào Windows.
 
-Trên Linux, sử dụng bộ mã nguồn Python ở thư mục gốc của dự án để giám sát tiến trình, kết nối mạng và phân tích lưu lượng PCAP.
+## Giám sát, phân tích và truy vết
 
-### Bước 1: Cài đặt các gói phụ thuộc trên Linux
-Cài đặt Python 3 (`venv`, `tkinter`), `tshark` (Wireshark CLI) và Java (OpenJDK - nếu dùng mô hình Weka J48):
+1. Trong **Giám sát**, chọn card mạng rồi bấm **Bắt đầu giám sát**. Ứng dụng lấy mẫu tiến trình đồng thời với bắt gói. **Hiện Traffic** mở cửa sổ xem gói trực tiếp.
+2. Bấm **Dừng** để kết thúc cả hai phần, đóng PCAPNG và phân tích lưu lượng. Tệp nằm ở `data/pcaps/`. Kết quả J48 và thông tin PID tìm được được ghi vào chú thích PCAPNG.
+3. Mở **Lưu lượng PCAP** trên Rust hoặc **Kết quả → Lưu lượng PCAP** trên Python. Cột **PID / Tiến trình** hiển thị ứng viên đối chiếu. Chọn một dòng để xem tám đặc trưng, TCP stream, SYN đầu tiên, tên miền quan sát từ TLS SNI hoặc HTTP Host và dấu hiệu Stratum.
+4. **Mở PCAP…** phân tích bản ghi ngoại tuyến. Hai bản đọc lại PID đã lưu bởi Python hoặc Rust. Với tệp mang tên `session_*` hoặc `traffic_*` trong `data/pcaps/`, ứng dụng có thể bổ sung kết quả từ `data/system_events.jsonl` dựa trên cả hai cặp IP–cổng và thời điểm quan sát. Dòng thiếu dữ liệu hiển thị **Chưa đối chiếu được**.
+5. Trong **Kết quả Tiến trình**, mở **Truy vết** để xem đường dẫn tệp, PID cha, thông tin nguồn tải từ `Zone.Identifier` và kết nối tại lúc cảnh báo nếu các dữ liệu này có sẵn.
 
-```bash
-# Ubuntu / Debian
-sudo apt update
-sudo apt install -y python3 python3-venv python3-pip python3-tk tshark default-jre
+J48 phân loại `miner` hoặc `notminer` theo bộ ba **IP nguồn, IP đích, cổng đích**. Mỗi dòng tổng hợp tám đặc trưng `ackpush_ratio`, `bpp`, `ppf`, `ppm`, `request_ratio`, `syn_ratio`, `rst_ratio`, `fin_ratio`. Cặp thông điệp `mining.notify` và `mining.submit` theo hai chiều là bằng chứng giao thức được hiển thị cạnh nhãn mô hình. TLS và các thông điệp chia qua nhiều gói có thể làm giảm bằng chứng quan sát được.
 
-# Cho phép người dùng hiện tại bắt gói tin bằng tshark/dumpcap không cần root (tùy chọn)
-sudo dpkg-reconfigure wireshark-common
-sudo usermod -aG wireshark $USER
+### Điểm cảnh báo tiến trình
+
+Điểm 0–3 cho biết đã quan sát được bao nhiêu nhóm dấu hiệu trên cùng một lần chạy tiến trình. Mỗi nhóm đóng góp tối đa một điểm.
+
+| Nhóm | Ví dụ dấu hiệu |
+|---|---|
+| Tính toán | Tải CPU hoặc GPU cao qua nhiều mẫu |
+| Kết nối | Cổng đầu xa thuộc danh sách cổng pool hoặc kết nối lặp lại đến cùng IP công khai |
+| Nhận dạng hoặc cấu hình | Tên miner đã biết, URI Stratum, tên miền pool hoặc tổ hợp tham số pool và ví/thuật toán |
+
+Khi có cảnh báo, 0–1 nhóm là **LOW**, 2 nhóm là **MEDIUM** (xem thêm bằng chứng), 3 nhóm là **HIGH** (ưu tiên kiểm tra trước). Đường dẫn tệp tạm và kết quả MalwareBazaar cung cấp ngữ cảnh, đóng góp 0 điểm. Tiến trình không có dấu hiệu sẽ không sinh cảnh báo.
+
+Trong bảng kết quả Windows quan sát ngày 09/12/2026, game TFT đạt tối đa 2/3 và XMRig đạt 3/3. Một miner đổi tên, đọc cấu hình từ tệp và chỉ lộ hành vi tính toán cùng kết nối cũng có thể đạt 2/3. Mở **Truy vết** để đọc dấu hiệu của từng PID. Nhãn J48 đánh giá lưu lượng mạng riêng.
+
+## Dựng và kiểm tra mô hình
+
+- Đặt `wekaready_miners.csv` và `wekaready_notminers.csv` trong `weka-data/`. [Bộ dữ liệu NESFIT](https://github.com/nesfit/DI-cryptominingdetection/tree/master/WEKA-CSV)
+- Đặt hai tệp JAR trong `weka-jars/`. [Weka 3.8.6](https://repo.maven.apache.org/maven2/nz/ac/waikato/cms/weka/weka-stable/3.8.6/weka-stable-3.8.6.jar) · [Bounce 0.18](https://repo.maven.apache.org/maven2/nz/ac/waikato/cms/weka/thirdparty/bounce/0.18/bounce-0.18.jar)
+
+```cmd
+if not exist data mkdir data
+.venv\Scripts\python.exe traffic_forensics.py weka-data weka-jars
+.venv\Scripts\python.exe mining_model.py train weka-data weka-jars data\traffic.model
 ```
 
-### Bước 2: Tạo môi trường ảo và cài đặt thư viện Python
-```bash
-git clone https://github.com/HoHuy1503/NT334_CryptoMinerDetector.git
-cd NT334_CryptoMinerDetector
+Lệnh `traffic_forensics.py` đánh giá J48 qua kiểm định chéo phân tầng 5 fold, seed 1, với `ClassBalancer` và `-M 100`. Lệnh `train` tạo mô hình triển khai từ toàn bộ dữ liệu. Khi đổi mô hình, dùng JDK 17 trở lên để xuất lại cây, biên dịch bản Rust và dùng tệp thực thi mới để đối chiếu dự đoán trên cùng CSV.
 
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
+```cmd
+java -cp "weka-jars/*" rust\ExportTrafficModel.java data\traffic.model rust\src\traffic_model.rs
+cargo build --release --locked --manifest-path rust\Cargo.toml
+.venv\Scripts\python.exe extract_features.py "data\pcaps\cgminer.g0.pcapng" > data\features.csv
+.venv\Scripts\python.exe mining_model.py predict data\features.csv weka-jars data\traffic.model --output data\predictions_python.csv
+rust\target\release\crypto_miner_detector.exe --predict-features data\features.csv > data\predictions_rust.csv
 ```
 
-### Bước 3: Khởi chạy trên Linux
+Dòng SHA-256 đầu `rust/src/traffic_model.rs` nhận diện tệp Weka đã dùng để xuất cây. Sau mỗi lần thay tệp mô hình, đối chiếu nhãn trên cùng bộ đặc trưng trước khi đóng gói bản Rust mới.
 
-1. **Chạy giám sát trên Terminal (Headless / Server Linux không có GUI)**:
-   ```bash
-   python3 main.py
-   ```
-   *(Nhấn `Ctrl+C` để dừng giám sát. Nhật ký được lưu tại `data/system_events.jsonl` và `data/alerts.jsonl`).*
+## Kiểm thử và kết quả
 
-2. **Chạy giao diện Desktop (Trên Linux Desktop có X11/Wayland)**:
-   ```bash
-   python3 ui.py
-   ```
+```cmd
+.venv\Scripts\python.exe -B -m unittest discover -v
+cargo build --release --locked --manifest-path rust\Cargo.toml
+cargo test --release --locked --manifest-path rust\Cargo.toml -- --include-ignored
+```
 
-3. **Huấn luyện và chạy phân tích lưu lượng PCAP với Weka J48 trên Linux**:
-   Đặt `wekaready_miners.csv` và `wekaready_notminers.csv` từ [NESFIT WEKA-CSV](https://github.com/nesfit/DI-cryptominingdetection/tree/master/WEKA-CSV) vào thư mục `weka-data/`, cùng `weka-stable-3.8.6.jar` và `bounce-0.18.jar` vào thư mục `weka-jars/`:
-   ```bash
-   mkdir -p data
-   # Huấn luyện mô hình J48
-   python3 mining_model.py train weka-data weka-jars data/traffic.model
+Bài tích hợp Rust dùng Npcap Loopback và tạo dữ liệu kiểm thử cục bộ. Trên bản làm việc kiểm tra ngày 09/12/2026, 12 bài kiểm thử Python đạt. Bài tích hợp Rust đã xác nhận PCAPNG có thể đọc lại cùng PID sau khi dừng.
 
-   # Trích xuất 8 đặc trưng từ file PCAP và dự đoán bằng mô hình J48
-   python3 extract_features.py capture.pcapng > data/features.csv
-   python3 mining_model.py predict data/features.csv weka-jars data/traffic.model --output data/predictions.csv
-   ```
+| Bản ghi đã kiểm tra | Số bộ ba IPv4/TCP | Dự đoán `miner` | Dự đoán `notminer` |
+| --- | ---: | ---: | ---: |
+| 13 tệp PCAPNG gốc của NESFIT | 7.288 | 829 | 6.459 |
 
----
+Python và Rust khớp cả tám đặc trưng và nhãn dự đoán trên từng bộ ba trong từng tệp. Đây là phép đối chiếu hai bản triển khai. Khi kiểm định chéo 5 phần trên CSV có nhãn NESFIT, recall đạt 90,11% và precision đạt 11,74%.
 
-## 4. Tích hợp MalwareBazaar Threat Intelligence (Tùy chọn)
+## Nhật ký và quyền riêng tư
 
-Chương trình hỗ trợ gửi mã băm **SHA-256** của tệp thực thi bị cảnh báo lên MalwareBazaar để kiểm tra danh tiếng mã độc (chỉ gửi chuỗi hash SHA-256, không tải tệp lên):
-
-- **Trên Windows (CMD)**:
-  ```cmd
-  set MALWAREBAZAAR_AUTH_KEY=YOUR_API_KEY
-  CryptoMinerDetector\target\release\crypto_miner_detector.exe
-  ```
-- **Trên Linux (Bash)**:
-  ```bash
-  export MALWAREBAZAAR_AUTH_KEY="YOUR_API_KEY"
-  python3 main.py
-  ```
-
----
-
-## 5. Dữ liệu & Quyền riêng tư
-
-- Toàn bộ nhật ký hệ thống (`data/system_events.jsonl`), cảnh báo (`data/alerts.jsonl`) và các bản ghi gói tin (`*.pcapng`) được lưu cục bộ và đã được cấu hình loại trừ khỏi Git trong `.gitignore`.
-- Khi kiểm tra tham số dòng lệnh (`cmdline`), chương trình chỉ lưu lại nhãn chỉ báo (`STRATUM_POOL_URI`, `KNOWN_MINING_POOL_DOMAIN`, `MINER_CLI_FLAGS`), không ghi toàn bộ chuỗi tham số thô vào nhật ký để tránh làm lộ khóa bí mật hoặc token của hệ thống.
+- `data/system_events.jsonl` lưu snapshot tiến trình và kết nối. `data/alerts.jsonl` lưu cảnh báo. `data/pcaps/` chứa bản ghi bắt gói. Repo loại trừ các tệp này khỏi Git.
+- Ứng dụng lưu mã dấu hiệu khi kiểm tra tham số khởi chạy. PCAPNG có thể chứa payload mạng và chú thích có PID, tên tiến trình.
+- Tra cứu MalwareBazaar là tùy chọn. Trong CMD, đặt `MALWAREBAZAAR_AUTH_KEY` trước khi chạy nếu muốn bật tính năng. Yêu cầu tra cứu gửi mã SHA-256 của tệp.

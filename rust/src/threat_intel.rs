@@ -121,7 +121,7 @@ impl ThreatIntelClient {
                     if !already_present {
                         alert.indicators.push(RuleIndicator {
                             rule_id: "THREAT_INTEL_HASH_MATCH".to_string(),
-                            points: 60,
+                            points: 0,
                             details: json!({
                                 "sha256": res.sha256,
                                 "signature": res.signature,
@@ -131,8 +131,6 @@ impl ThreatIntelClient {
                             }),
                         });
                     }
-                    alert.score = (alert.score + 60).min(100);
-                    alert.severity = "high".to_string();
                 }
             }
         }

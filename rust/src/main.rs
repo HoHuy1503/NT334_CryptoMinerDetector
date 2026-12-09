@@ -6,6 +6,7 @@ mod rule_engine;
 mod threat_intel;
 mod trace;
 mod traffic_forensics;
+mod traffic_model;
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -27,6 +28,13 @@ fn main() {
     }
 
     match args[0].as_str() {
+        #[cfg(windows)]
+        "--capture-helper" => {
+            if let Err(err) = live_capture::capture_helper(&args[1..]) {
+                eprintln!("{err}");
+                std::process::exit(1);
+            }
+        }
         "--headless" | "monitor" => run_headless(),
         "--inspect-pid" | "inspect-pid" => {
             let Some(pid_str) = args.get(1) else {
@@ -60,8 +68,7 @@ fn main() {
                 std::process::exit(2);
             };
             let pcap_path = PathBuf::from(pcap_arg);
-            let snap_path = PathBuf::from("data").join("system_events.jsonl");
-            match analyze_capture(&pcap_path, Some(&snap_path), None) {
+            match analyze_capture(&pcap_path, None, None) {
                 Ok(rows) => {
                     let mut wtr = csv::Writer::from_writer(std::io::stdout());
                     for row in rows {
@@ -75,6 +82,16 @@ fn main() {
                 }
             }
         }
+        "--predict-features" => {
+            let Some(path) = args.get(1) else {
+                eprintln!("Usage: crypto_miner_detector --predict-features <features.csv>");
+                std::process::exit(2);
+            };
+            if let Err(err) = predict_features(Path::new(path)) {
+                eprintln!("Error: {err}");
+                std::process::exit(1);
+            }
+        }
         "--help" | "-h" => {
             println!("CryptoMinerDetector (Pure Rust)");
             println!("  (no args)                           Launch Desktop GUI");
@@ -82,6 +99,7 @@ fn main() {
             println!("  --inspect-pid <PID> [log_path]      Inspect PID in latest snapshot");
             println!("  --review-logs [snapshots] [alerts]  Review JSONL logs integrity and summary");
             println!("  --analyze-pcap <file.pcapng>        Extract 8 flow features, DPI & J48 predictions");
+            println!("  --predict-features <features.csv>   Run J48 on the same feature CSV as Weka");
         }
         other => {
             eprintln!("Unknown option: {}. Run with --help for usage.", other);
@@ -90,10 +108,43 @@ fn main() {
     }
 }
 
+fn predict_features(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let mut input = csv::Reader::from_path(path)?;
+    let mut header = input.headers()?.clone();
+    let mut columns = [0; 8];
+    for (index, name) in [
+        "ackpush_ratio", "bpp", "ppf", "ppm", "request_ratio",
+        "syn_ratio", "rst_ratio", "fin_ratio",
+    ].iter().enumerate() {
+        columns[index] = header.iter().position(|field| field == *name)
+            .ok_or_else(|| format!("Missing feature column: {name}"))?;
+    }
+    if header.iter().any(|field| field == "prediction") {
+        return Err("Input already has a prediction column".into());
+    }
+    header.push_field("prediction");
+    let mut output = csv::Writer::from_writer(std::io::stdout().lock());
+    output.write_record(&header)?;
+    for (index, record) in input.records().enumerate() {
+        let mut record = record?;
+        let mut features = [0.0_f64; 8];
+        for (value, column) in features.iter_mut().zip(columns) {
+            *value = record[column].parse()?;
+            if !value.is_finite() {
+                return Err(format!("Invalid numeric feature on input row {}", index + 2).into());
+            }
+        }
+        record.push_field(traffic_model::predict(features));
+        output.write_record(&record)?;
+    }
+    output.flush()?;
+    Ok(())
+}
+
 fn run_gui() {
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
-            .with_inner_size([1080.0, 720.0])
+            .with_inner_size([1260.0, 760.0])
             .with_min_inner_size([820.0, 540.0])
             .with_title("CryptoMinerDetector"),
         ..Default::default()

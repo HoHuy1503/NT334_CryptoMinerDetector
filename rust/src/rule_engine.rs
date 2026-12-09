@@ -274,17 +274,15 @@ pub fn detect(snapshot: &SystemSnapshot, state: &mut DetectorState) -> Vec<Detec
         }
         let identity = ProcessIdentity::from_process(proc);
         let mut indicators: Vec<RuleIndicator> = Vec::new();
-        let mut score: u32 = 0;
 
-        // 1. SUSTAINED_HIGH_CPU (+25)
+        // 1. SUSTAINED_HIGH_CPU
         if proc.cpu_percent >= CPU_HIGH_PERCENT {
             let streak = state.cpu_streaks.entry(identity.clone()).or_insert(0);
             *streak += 1;
             if *streak >= CPU_HIGH_STREAK {
-                score += 25;
                 indicators.push(RuleIndicator {
                     rule_id: "SUSTAINED_HIGH_CPU".to_string(),
-                    points: 25,
+                    points: 0,
                     details: json!({
                         "cpu_percent": proc.cpu_percent,
                         "consecutive_samples": *streak,
@@ -297,17 +295,16 @@ pub fn detect(snapshot: &SystemSnapshot, state: &mut DetectorState) -> Vec<Detec
             state.cpu_streaks.remove(&identity);
         }
 
-        // 2. SUSTAINED_PROCESS_CPU_WHILE_SYSTEM_IDLE (+20)
+        // 2. SUSTAINED_PROCESS_CPU_WHILE_SYSTEM_IDLE
         if snapshot.system_cpu_percent <= IDLE_SYSTEM_CPU_MAX
             && proc.cpu_percent >= PROCESS_CPU_WHILE_IDLE_MIN
         {
             let streak = state.idle_cpu_streaks.entry(identity.clone()).or_insert(0);
             *streak += 1;
             if *streak >= IDLE_CPU_REQUIRED_SAMPLES {
-                score += 20;
                 indicators.push(RuleIndicator {
                     rule_id: "SUSTAINED_PROCESS_CPU_WHILE_SYSTEM_IDLE".to_string(),
-                    points: 20,
+                    points: 0,
                     details: json!({
                         "process_cpu_percent": proc.cpu_percent,
                         "system_cpu_percent": snapshot.system_cpu_percent,
@@ -320,16 +317,15 @@ pub fn detect(snapshot: &SystemSnapshot, state: &mut DetectorState) -> Vec<Detec
             state.idle_cpu_streaks.remove(&identity);
         }
 
-        // 3. SUSTAINED_GPU_ENGINE_ACTIVITY (+20)
+        // 3. SUSTAINED_GPU_ENGINE_ACTIVITY
         let gpu_percent = proc.gpu_engine_percent.unwrap_or(0.0);
         if gpu_percent >= GPU_HIGH_PERCENT {
             let streak = state.gpu_streaks.entry(identity.clone()).or_insert(0);
             *streak += 1;
             if *streak >= GPU_HIGH_REQUIRED_SAMPLES {
-                score += 20;
                 indicators.push(RuleIndicator {
                     rule_id: "SUSTAINED_GPU_ENGINE_ACTIVITY".to_string(),
-                    points: 20,
+                    points: 0,
                     details: json!({
                         "gpu_engine_percent": gpu_percent,
                         "gpu_engine_type": proc.gpu_engine_type,
@@ -343,7 +339,7 @@ pub fn detect(snapshot: &SystemSnapshot, state: &mut DetectorState) -> Vec<Detec
             state.gpu_streaks.remove(&identity);
         }
 
-        // 4. EXECUTABLE_IN_USER_TEMP_LOCATION (+15)
+        // 4. EXECUTABLE_IN_USER_TEMP_LOCATION
         let normalized_exe = proc.exe.replace('/', "\\").to_lowercase();
         let path_markers: Vec<&str> = LOW_REPUTATION_PATHS
             .iter()
@@ -351,10 +347,9 @@ pub fn detect(snapshot: &SystemSnapshot, state: &mut DetectorState) -> Vec<Detec
             .filter(|marker| normalized_exe.contains(marker))
             .collect();
         if !path_markers.is_empty() {
-            score += 15;
             indicators.push(RuleIndicator {
                 rule_id: "EXECUTABLE_IN_USER_TEMP_LOCATION".to_string(),
-                points: 15,
+                points: 0,
                 details: json!({
                     "executable_path": proc.exe,
                     "matched_location_patterns": path_markers,
@@ -363,7 +358,7 @@ pub fn detect(snapshot: &SystemSnapshot, state: &mut DetectorState) -> Vec<Detec
             });
         }
 
-        // 5. MINER_PROCESS_NAME (+60)
+        // 5. MINER_PROCESS_NAME
         let base_name = proc
             .name
             .replace('\\', "/")
@@ -373,10 +368,9 @@ pub fn detect(snapshot: &SystemSnapshot, state: &mut DetectorState) -> Vec<Detec
             .to_lowercase();
         let normalized_name = base_name.strip_suffix(".exe").unwrap_or(&base_name);
         if SUSPICIOUS_PROCESS_NAMES.contains(&normalized_name) {
-            score += 60;
             indicators.push(RuleIndicator {
                 rule_id: "MINER_PROCESS_NAME".to_string(),
-                points: 60,
+                points: 0,
                 details: json!({
                     "matched_name": proc.name,
                     "normalized_name": normalized_name,
@@ -386,15 +380,14 @@ pub fn detect(snapshot: &SystemSnapshot, state: &mut DetectorState) -> Vec<Detec
         }
 
         // 6. Tiered Command-Line Scoring:
-        //    - MINING_STRATUM_COMMAND_LINE (+40) for STRATUM_POOL_URI or KNOWN_MINING_POOL_DOMAIN
-        //    - MINING_CLI_FLAG_COMBINATION (+20) for MINER_CLI_FLAGS alone
+        //    - MINING_STRATUM_COMMAND_LINE for STRATUM_POOL_URI or KNOWN_MINING_POOL_DOMAIN
+        //    - MINING_CLI_FLAG_COMBINATION for MINER_CLI_FLAGS alone
         let high_conf_cmd: Vec<String> = ["STRATUM_POOL_URI", "KNOWN_MINING_POOL_DOMAIN"]
             .iter()
             .filter(|m| proc.command_line_indicators.iter().any(|c| c == **m))
             .map(|s| (*s).to_string())
             .collect();
         if !high_conf_cmd.is_empty() {
-            score += 40;
             let pattern_label = if high_conf_cmd == vec!["STRATUM_POOL_URI".to_string()] {
                 "stratum pool URI".to_string()
             } else {
@@ -402,7 +395,7 @@ pub fn detect(snapshot: &SystemSnapshot, state: &mut DetectorState) -> Vec<Detec
             };
             indicators.push(RuleIndicator {
                 rule_id: "MINING_STRATUM_COMMAND_LINE".to_string(),
-                points: 40,
+                points: 0,
                 details: json!({
                     "matched_pattern": pattern_label,
                     "matched_indicators": high_conf_cmd,
@@ -414,10 +407,9 @@ pub fn detect(snapshot: &SystemSnapshot, state: &mut DetectorState) -> Vec<Detec
             .iter()
             .any(|c| c == "MINER_CLI_FLAGS")
         {
-            score += 20;
             indicators.push(RuleIndicator {
                 rule_id: "MINING_CLI_FLAG_COMBINATION".to_string(),
-                points: 20,
+                points: 0,
                 details: json!({
                     "matched_pattern": "pool and wallet/algorithm CLI flags",
                     "matched_indicators": ["MINER_CLI_FLAGS"],
@@ -426,7 +418,7 @@ pub fn detect(snapshot: &SystemSnapshot, state: &mut DetectorState) -> Vec<Detec
             });
         }
 
-        // 7. MINING_POOL_PORT (+30)
+        // 7. MINING_POOL_PORT
         let mut pool_port_matches = Vec::new();
         if let Some(conns) = by_pid.get(&proc.pid) {
             for conn in conns {
@@ -446,10 +438,9 @@ pub fn detect(snapshot: &SystemSnapshot, state: &mut DetectorState) -> Vec<Detec
             }
         }
         if !pool_port_matches.is_empty() {
-            score += 30;
             indicators.push(RuleIndicator {
                 rule_id: "MINING_POOL_PORT".to_string(),
-                points: 30,
+                points: 0,
                 details: json!({
                     "connections": pool_port_matches,
                     "matched_ports": COMMON_POOL_PORTS,
@@ -457,7 +448,7 @@ pub fn detect(snapshot: &SystemSnapshot, state: &mut DetectorState) -> Vec<Detec
             });
         }
 
-        // 8. PERSISTENT_EXTERNAL_CONNECTION (+15)
+        // 8. PERSISTENT_EXTERNAL_CONNECTION
         let mut persistent_endpoints = Vec::new();
         if let Some(streaks) = state.connection_streaks.get(&identity) {
             for (endpoint, count) in streaks {
@@ -470,10 +461,9 @@ pub fn detect(snapshot: &SystemSnapshot, state: &mut DetectorState) -> Vec<Detec
             }
         }
         if !persistent_endpoints.is_empty() {
-            score += 15;
             indicators.push(RuleIndicator {
                 rule_id: "PERSISTENT_EXTERNAL_CONNECTION".to_string(),
-                points: 15,
+                points: 0,
                 details: json!({
                     "endpoints": persistent_endpoints,
                     "required_samples": PUBLIC_CONNECTION_STREAK,
@@ -482,7 +472,7 @@ pub fn detect(snapshot: &SystemSnapshot, state: &mut DetectorState) -> Vec<Detec
             });
         }
 
-        // 9. BEHAVIORAL_COMPUTE_AND_NETWORK_SYNERGY (+25)
+        // 9. BEHAVIORAL_COMPUTE_AND_NETWORK_SYNERGY
         let compute_rules: Vec<String> = indicators
             .iter()
             .map(|i| i.rule_id.as_str())
@@ -504,10 +494,9 @@ pub fn detect(snapshot: &SystemSnapshot, state: &mut DetectorState) -> Vec<Detec
             .collect();
 
         if !compute_rules.is_empty() && !network_rules.is_empty() {
-            score += 25;
             indicators.push(RuleIndicator {
                 rule_id: "BEHAVIORAL_COMPUTE_AND_NETWORK_SYNERGY".to_string(),
-                points: 25,
+                points: 0,
                 details: json!({
                     "compute_indicators": compute_rules,
                     "network_indicators": network_rules,
@@ -517,10 +506,22 @@ pub fn detect(snapshot: &SystemSnapshot, state: &mut DetectorState) -> Vec<Detec
         }
 
         if !indicators.is_empty() {
-            score = score.min(100);
-            let severity = if score >= 60 {
+            let mut seen = std::collections::HashSet::new();
+            for indicator in &mut indicators {
+                let group = match indicator.rule_id.as_str() {
+                    "SUSTAINED_HIGH_CPU" | "SUSTAINED_PROCESS_CPU_WHILE_SYSTEM_IDLE" | "SUSTAINED_GPU_ENGINE_ACTIVITY" => "compute",
+                    "MINING_POOL_PORT" | "PERSISTENT_EXTERNAL_CONNECTION" => "network",
+                    "MINER_PROCESS_NAME" | "MINING_STRATUM_COMMAND_LINE" | "MINING_CLI_FLAG_COMBINATION" => "identity_or_config",
+                    _ => continue,
+                };
+                if seen.insert(group) {
+                    indicator.points = 1;
+                }
+            }
+            let score = seen.len() as u32;
+            let severity = if score == 3 {
                 "high"
-            } else if score >= 25 {
+            } else if score == 2 {
                 "medium"
             } else {
                 "low"
@@ -536,7 +537,7 @@ pub fn detect(snapshot: &SystemSnapshot, state: &mut DetectorState) -> Vec<Detec
                 rule_id: "PROCESS_RISK_SUMMARY".to_string(),
                 severity: severity.to_string(),
                 score,
-                message: "Điểm ưu tiên kiểm tra dựa trên các dấu hiệu bên dưới; đây không phải kết luận chắc chắn có miner.".to_string(),
+                message: "Số nhóm dấu hiệu quan sát được (0–3). Dùng để ưu tiên kiểm tra.".to_string(),
                 indicators,
                 trace: None,
             });
@@ -560,4 +561,33 @@ pub fn format_alert(alert: &DetectionAlert) -> String {
         alert.score,
         rules.join(",")
     )
+}
+
+#[cfg(test)]
+mod evidence_score_tests {
+    use super::*;
+
+    #[test]
+    fn counts_families_even_when_multiple_rules_fire() {
+        let mut snapshot: SystemSnapshot = serde_json::from_value(json!({
+            "timestamp": "test", "hostname": "test", "os": "nt", "event_type": "snapshot",
+            "system_cpu_percent": 12, "process_count": 1, "processes": [{
+                "timestamp": "test", "pid": 42, "name": "game.exe", "command_line_indicators": [],
+                "exe": "", "cpu_percent": 95, "memory_percent": 1, "status": "running",
+                "create_time": 1, "gpu_engine_percent": 88
+            }],
+            "connections": [{"timestamp": "test", "pid": 42, "family": "IPv4",
+                "conn_type": "TCP", "remote_address": "1.1.1.1:3333", "status": "ESTABLISHED"}]
+        })).unwrap();
+        let mut state = DetectorState::default();
+        for _ in 0..10 {
+            detect(&snapshot, &mut state);
+        }
+        let alert = detect(&snapshot, &mut state).pop().unwrap();
+        assert_eq!((alert.score, alert.severity.as_str()), (2, "medium"));
+        snapshot.processes[0].command_line_indicators.push("STRATUM_POOL_URI".into());
+        let alert = detect(&snapshot, &mut state).pop().unwrap();
+        assert_eq!((alert.score, alert.severity.as_str()), (3, "high"));
+        assert_eq!(alert.indicators.iter().map(|i| i.points).sum::<u32>(), 3);
+    }
 }

@@ -11,7 +11,7 @@ from extract_features import extract
 from mining_model import run
 from traffic_forensics import FEATURES
 
-from traffic_evidence import enrich
+from traffic_evidence import enrich, saved_processes
 
 EVIDENCE = ("domains", "streams", "initiators", "processes", "stratum_streams")
 
@@ -20,6 +20,11 @@ FIELDS = ("src", "dst", "dport", "flows", "packets", "ip_bytes", *FEATURES)
 
 
 def analyze(capture, snapshots=None, since=None):
+    capture = Path(capture)
+    recorded = saved_processes(capture) if snapshots is None else {}
+    if (snapshots is None and capture.stem.startswith(("session_", "traffic_"))
+            and capture.resolve().parent == (ROOT / "data" / "pcaps").resolve()):
+        snapshots = ROOT / "data" / "system_events.jsonl"
     model = ROOT / "data" / "traffic.model"
     jars = next((p for p in (ROOT / "weka-jars", Path(tempfile.gettempdir()) / "nt334-weka")
                  if list(p.glob("weka*.jar"))), None)
@@ -38,7 +43,7 @@ def analyze(capture, snapshots=None, since=None):
         run(SimpleNamespace(action="predict", source=source, jars=jars,
                             model=model, output=output), tmp)
         with output.open(newline="", encoding="utf-8") as stream:
-            return enrich(capture, list(csv.DictReader(stream)), snapshots, since)
+            return enrich(capture, list(csv.DictReader(stream)), snapshots, since, recorded)
 
 
 class CapturePanel(ttk.Frame):
@@ -53,10 +58,12 @@ class CapturePanel(ttk.Frame):
         self.status.pack(anchor="w")
         frame = ttk.Frame(self)
         frame.pack(fill="both", expand=True)
-        columns = ("src", "dst", "dport", "prediction")
+        columns = ("src", "dst", "dport", "prediction", "processes")
         self.table = ttk.Treeview(frame, columns=columns, show="headings", selectmode="browse")
-        for col, title in zip(columns, ("IP nguồn", "IP đích", "Cổng đích", "Dự đoán J48")):
+        titles = ("IP nguồn", "IP đích", "Cổng đích", "Dự đoán J48", "PID / Tiến trình")
+        for col, title, width in zip(columns, titles, (140, 140, 95, 130, 240)):
             self.table.heading(col, text=title)
+            self.table.column(col, width=width, stretch=col != "dport")
         scroll = ttk.Scrollbar(frame, command=self.table.yview)
         self.table.configure(yscrollcommand=scroll.set)
         scroll.pack(side="right", fill="y")
@@ -142,6 +149,7 @@ class CapturePanel(ttk.Frame):
         for index in range(start, end):
             row = self.rows[index]
             values = tuple(row[key] for key in ("src", "dst", "dport", "prediction"))
+            values += (row.get("processes") or "Chưa đối chiếu được",)
             self.table.insert("", "end", iid=str(index), values=values)
         if end < len(self.rows):
             self.after(10, self.render_batch, version, end)

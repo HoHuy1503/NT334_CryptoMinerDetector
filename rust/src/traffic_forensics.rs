@@ -1,29 +1,67 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read, Seek};
 use std::net::Ipv4Addr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Local};
-use etherparse::{NetHeaders, PacketHeaders, TransportHeader};
+use etherparse::{LaxPacketHeaders, NetHeaders, TransportHeader};
 use pcap_file::pcap::PcapReader;
 use pcap_file::pcapng::PcapNgReader;
+use pcap_file::pcapng::blocks::interface_description::InterfaceDescriptionOption;
+use pcap_file::pcapng::blocks::section_header::SectionHeaderOption;
 use pcap_file::pcapng::Block;
+use pcap_file::DataLink;
+use serde::Deserialize;
 use serde_json::Value;
 
-use crate::models::{FlowTripletResult, SystemSnapshot};
+use crate::models::FlowTripletResult;
+
+pub const CAPTURE_COMMENT: &str = "CryptoMinerDetector J48\n";
+const MICROS_PER_SECOND: i64 = 1_000_000;
+type Triplet = (Ipv4Addr, Ipv4Addr, u16);
+type RecordedProcesses = HashMap<Triplet, String>;
+type SocketPair = (String, String);
+
+#[derive(Deserialize)]
+struct RecordedProcessRow {
+    src: Ipv4Addr,
+    dst: Ipv4Addr,
+    dport: u16,
+    processes: String,
+}
+
+fn saved_processes(options: &[SectionHeaderOption<'_>]) -> RecordedProcesses {
+    let mut csv = None;
+    for option in options {
+        if let SectionHeaderOption::Comment(text) = option {
+            if let Some(header) = text.strip_prefix(CAPTURE_COMMENT) {
+                csv = Some(header.to_string());
+            } else if let Some(content) = &mut csv {
+                content.push_str(text);
+            }
+        }
+    }
+    let Some(csv) = csv else { return HashMap::new() };
+    csv::Reader::from_reader(csv.as_bytes())
+        .deserialize::<RecordedProcessRow>()
+        .filter_map(Result::ok)
+        .filter(|row| !row.processes.is_empty())
+        .map(|row| ((row.src, row.dst, row.dport), row.processes))
+        .collect()
+}
 
 #[derive(Debug, Default, Clone)]
 struct DirectionalFlow {
     packets: usize,
     octets: usize,
     flags: u8,
-    first_sec: Option<f64>,
-    last_sec: Option<f64>,
+    first_sec: Option<i64>,
+    last_sec: Option<i64>,
 }
 
 impl DirectionalFlow {
-    fn update(&mut self, ts: f64, ip_len: usize, tcp_flags: u8) {
+    fn update(&mut self, ts: i64, ip_len: usize, tcp_flags: u8) {
         self.packets += 1;
         self.octets += ip_len;
         self.flags |= tcp_flags;
@@ -56,7 +94,85 @@ struct StreamEvidence {
     hosts: BTreeSet<String>,
     notify_senders: BTreeSet<String>,
     submit_senders: BTreeSet<String>,
-    endpoints: Option<(String, String)>,
+    endpoints: Option<SocketPair>,
+    window: Option<(i64, i64)>,
+}
+
+struct TcpStream {
+    id: usize,
+    opener: Option<(Ipv4Addr, u16, u32)>,
+    reset: bool,
+}
+
+fn packet_headers(link: DataLink, data: &[u8]) -> Option<LaxPacketHeaders<'_>> {
+    match link {
+        DataLink::ETHERNET => LaxPacketHeaders::from_ethernet(data).ok(),
+        DataLink::RAW | DataLink::IPV4 => LaxPacketHeaders::from_ip(data).ok(),
+        DataLink::NULL | DataLink::LOOP if data.starts_with(&[2, 0, 0, 0])
+            || data.starts_with(&[0, 0, 0, 2]) => LaxPacketHeaders::from_ip(&data[4..]).ok(),
+        DataLink::LINUX_SLL if data.get(14..16) == Some(&[8, 0]) =>
+            LaxPacketHeaders::from_ip(&data[16..]).ok(),
+        DataLink::LINUX_SLL2 if data.len() >= 20 && data.starts_with(&[8, 0]) =>
+            LaxPacketHeaders::from_ip(&data[20..]).ok(),
+        _ => None,
+    }
+}
+
+fn scan_capture(
+    path: &Path,
+    mut handle: impl FnMut(i64, DataLink, usize, &[u8]),
+) -> Result<RecordedProcesses, String> {
+    let mut file = BufReader::new(File::open(path).map_err(|e| format!("Không mở được PCAP: {e}"))?);
+    let mut magic = [0; 4];
+    file.read_exact(&mut magic).map_err(|e| format!("PCAP thiếu tiêu đề: {e}"))?;
+    file.rewind().map_err(|e| e.to_string())?;
+    if magic == *b"\x0a\x0d\x0d\x0a" {
+        let mut reader = PcapNgReader::new(file).map_err(|e| format!("Lỗi đọc PCAPNG: {e}"))?;
+        let recorded = saved_processes(&reader.section().options);
+        let mut interfaces = Vec::new();
+        while let Some(block) = reader.next_block() {
+            match block.map_err(|e| format!("Lỗi đọc khối PCAPNG: {e}"))? {
+                Block::SectionHeader(_) => interfaces.clear(),
+                Block::InterfaceDescription(interface) => {
+                    let mut resolution = 6;
+                    let mut offset = 0;
+                    for option in interface.options {
+                        match option {
+                            InterfaceDescriptionOption::IfTsResol(value) => resolution = value,
+                            InterfaceDescriptionOption::IfTsOffset(value) => offset = value as i64,
+                            _ => {}
+                        }
+                    }
+                    let ticks_per_second = if resolution & 0x80 == 0 {
+                        10_u128.checked_pow(resolution.into()).unwrap_or(u128::MAX)
+                    } else {
+                        1_u128 << (resolution & 0x7f)
+                    };
+                    interfaces.push((interface.linktype, ticks_per_second, offset));
+                }
+                Block::EnhancedPacket(packet) => {
+                    let &(link, ticks_per_second, offset) = interfaces
+                        .get(packet.interface_id as usize)
+                        .ok_or_else(|| format!("PCAPNG thiếu card mạng {}", packet.interface_id))?;
+                    // pcap-file 2.0 stores the raw tick counter in Duration as nanoseconds.
+                    let micros = packet.timestamp.as_nanos() * MICROS_PER_SECOND as u128 / ticks_per_second;
+                    let timestamp = i64::try_from(micros as i128 + i128::from(offset) * i128::from(MICROS_PER_SECOND))
+                        .map_err(|_| "Thời gian PCAPNG ngoài phạm vi hỗ trợ".to_string())?;
+                    handle(timestamp, link, packet.original_len as usize, &packet.data);
+                }
+                _ => {}
+            }
+        }
+        Ok(recorded)
+    } else {
+        let mut reader = PcapReader::new(file).map_err(|e| format!("Lỗi đọc PCAP: {e}"))?;
+        let link = reader.header().datalink;
+        while let Some(packet) = reader.next_packet() {
+            let packet = packet.map_err(|e| format!("Lỗi đọc gói PCAP: {e}"))?;
+            handle(packet.timestamp.as_micros() as i64, link, packet.orig_len as usize, &packet.data);
+        }
+        Ok(HashMap::new())
+    }
 }
 
 /// Pure Rust offline & live PCAP/PCAPNG feature extractor, DPI Stratum detector, and J48 classifier.
@@ -65,69 +181,38 @@ pub fn analyze_capture(
     snapshots_path: Option<&Path>,
     since: Option<DateTime<Local>>,
 ) -> Result<Vec<FlowTripletResult>, String> {
-    let mut packets_raw: Vec<(f64, Vec<u8>)> = Vec::new();
-
-    // Detect magic bytes for PCAP vs PCAPNG
-    let mut header_check = [0u8; 4];
-    {
-        use std::io::Read;
-        let mut f = File::open(capture_path).map_err(|e| format!("Không mở được PCAP: {}", e))?;
-        if f.read(&mut header_check).unwrap_or(0) < 4 {
-            return Ok(Vec::new());
-        }
-    }
-
-    if &header_check == b"\x0a\x0d\x0d\x0a" {
-        let file = File::open(capture_path).map_err(|e| e.to_string())?;
-        let mut reader = PcapNgReader::new(file).map_err(|e| format!("Lỗi đọc PCAPNG: {}", e))?;
-
-        while let Some(block_res) = reader.next_block() {
-            let Ok(block) = block_res else { break };
-            match block {
-                Block::EnhancedPacket(epb) => {
-                    let ts_sec = epb.timestamp.as_secs_f64();
-                    packets_raw.push((ts_sec, epb.data.into_owned()));
-                }
-                Block::SimplePacket(spb) => {
-                    packets_raw.push((0.0, spb.data.into_owned()));
-                }
-                _ => {}
-            }
-        }
-    } else {
-        let file = File::open(capture_path).map_err(|e| e.to_string())?;
-        let mut reader = PcapReader::new(file).map_err(|e| format!("Lỗi đọc PCAP: {}", e))?;
-        while let Some(pkt_res) = reader.next_packet() {
-            let Ok(pkt) = pkt_res else { break };
-            let ts_sec = pkt.timestamp.as_secs_f64();
-            packets_raw.push((ts_sec, pkt.data.into_owned()));
-        }
-    }
-
     let mut next_stream_id: usize = 0;
-    let mut stream_map: HashMap<CanonicalEndpointPair, usize> = HashMap::new();
+    let mut stream_map: HashMap<CanonicalEndpointPair, TcpStream> = HashMap::new();
     let mut stream_evidence: HashMap<usize, StreamEvidence> = HashMap::new();
     let mut directional_flows: BTreeMap<(usize, Ipv4Addr, u16, Ipv4Addr, u16), DirectionalFlow> =
         BTreeMap::new();
     let mut triplet_streams: BTreeMap<(Ipv4Addr, Ipv4Addr, u16), BTreeSet<usize>> = BTreeMap::new();
 
-    for (ts, raw) in &packets_raw {
-        let parsed = PacketHeaders::from_ethernet_slice(raw)
-            .or_else(|_| PacketHeaders::from_ip_slice(raw));
-        let Ok(headers) = parsed else { continue };
-
-        let Some(NetHeaders::Ipv4(ipv4, _)) = headers.net else {
-            continue;
-        };
-        let Some(TransportHeader::Tcp(tcp)) = headers.transport else {
-            continue;
-        };
-
+    let local_capture_dir = Path::new("data").join("pcaps");
+    let local_snapshot = capture_path
+        .file_stem().and_then(|name| name.to_str())
+        .filter(|name| name.starts_with("session_") || name.starts_with("traffic_"))
+        .and_then(|_| capture_path.canonicalize().ok())
+        .zip(local_capture_dir.canonicalize().ok())
+        .filter(|(capture, directory)| capture.parent() == Some(directory.as_path()))
+        .map(|_| PathBuf::from("data").join("system_events.jsonl"));
+    let snapshots_path = snapshots_path.or(local_snapshot.as_deref());
+    let recorded = scan_capture(capture_path, |timestamp, link, original_len, raw| {
+        let Some(headers) = packet_headers(link, raw) else { return };
+        let Some(NetHeaders::Ipv4(ipv4, _)) = headers.net else { return };
+        let Some(TransportHeader::Tcp(tcp)) = headers.transport else { return };
         let src = Ipv4Addr::from(ipv4.source);
         let dst = Ipv4Addr::from(ipv4.destination);
         let sport = tcp.source_port;
         let dport = tcp.destination_port;
-        let ip_len = ipv4.total_len as usize;
+        let payload = headers.payload.slice();
+        let ip_len = if ipv4.total_len == 0 {
+            // Windows TCP segmentation offload can leave Total Length unset.
+            ipv4.header_len() + tcp.header_len() + payload.len()
+                + original_len.saturating_sub(raw.len())
+        } else {
+            ipv4.total_len as usize
+        };
 
         let mut flags: u8 = 0;
         if tcp.fin {
@@ -156,16 +241,23 @@ pub fn analyze_capture(
         }
 
         let pair = CanonicalEndpointPair::new(src, sport, dst, dport);
-        let stream_id = *stream_map.entry(pair).or_insert_with(|| {
+        let opener = (tcp.syn && !tcp.ack).then_some((src, sport, tcp.sequence_number));
+        let mut new_stream = || {
             let id = next_stream_id;
             next_stream_id += 1;
-            id
-        });
+            TcpStream { id, opener, reset: false }
+        };
+        let stream = stream_map.entry(pair).or_insert_with(&mut new_stream);
+        if opener.is_some() && (stream.reset || stream.opener != opener) {
+            *stream = new_stream();
+        }
+        stream.reset |= tcp.rst;
+        let stream_id = stream.id;
 
         directional_flows
             .entry((stream_id, src, sport, dst, dport))
             .or_default()
-            .update(*ts, ip_len, flags);
+            .update(timestamp.div_euclid(MICROS_PER_SECOND), ip_len, flags);
 
         triplet_streams
             .entry((src, dst, dport))
@@ -174,13 +266,16 @@ pub fn analyze_capture(
 
         let ev = stream_evidence.entry(stream_id).or_default();
         if ev.endpoints.is_none() {
-            ev.endpoints = Some((format!("{}:{}", src, sport), format!("{}:{}", dst, dport)));
+            ev.endpoints = Some(sorted_pair(&format!("{src}:{sport}"), &format!("{dst}:{dport}")));
+        }
+        if snapshots_path.is_some() {
+            let (first, last) = ev.window.unwrap_or((timestamp, timestamp));
+            ev.window = Some((first.min(timestamp), last.max(timestamp)));
         }
         if tcp.syn && !tcp.ack && ev.initiator.is_none() {
             ev.initiator = Some(format!("{}:{}", src, sport));
         }
 
-        let payload = headers.payload.slice();
         if !payload.is_empty() && payload.len() <= 131_072 {
             if let Some(sni) = extract_tls_sni(payload) {
                 ev.hosts.insert(sni);
@@ -189,9 +284,13 @@ pub fn analyze_capture(
             }
             inspect_stratum_payload(payload, &format!("{}:{}", src, sport), ev);
         }
-    }
+    })?;
 
-    let owners = load_socket_owners(snapshots_path, since);
+    let windows = stream_evidence.values().filter_map(|ev| ev.window);
+    let first = since.map(|time| time.timestamp_micros()).or_else(|| windows.clone().map(|w| w.0).min());
+    let last = if since.is_some() { i64::MAX } else { windows.map(|w| w.1).max().unwrap_or(0) };
+    let pairs = stream_evidence.values().filter_map(|ev| ev.endpoints.as_ref()).collect();
+    let owners = load_socket_owners(snapshots_path, first, last, &pairs);
 
     // Group directional flows by (src, dst, dport) just like extract_features.py
     let mut grouped: BTreeMap<(Ipv4Addr, Ipv4Addr, u16), Vec<(u16, DirectionalFlow)>> =
@@ -214,15 +313,9 @@ pub fn analyze_capture(
             continue;
         }
         let size: usize = entries.iter().map(|(_, f)| f.octets).sum();
-        let min_first = entries
-            .iter()
-            .filter_map(|(_, f)| f.first_sec)
-            .fold(f64::INFINITY, f64::min);
-        let max_last = entries
-            .iter()
-            .filter_map(|(_, f)| f.last_sec)
-            .fold(f64::NEG_INFINITY, f64::max);
-        let seconds = (max_last as i64) - (min_first as i64);
+        let min_first = entries.iter().filter_map(|(_, f)| f.first_sec).min().unwrap_or(0);
+        let max_last = entries.iter().filter_map(|(_, f)| f.last_sec).max().unwrap_or(0);
+        let seconds = max_last.saturating_sub(min_first);
 
         let ackpush_count = entries
             .iter()
@@ -250,6 +343,7 @@ pub fn analyze_capture(
         let mut domains = BTreeSet::new();
         let mut initiators = BTreeSet::new();
         let mut processes = BTreeSet::new();
+        let recorded_processes = recorded.get(&(src, dst, dport));
         let mut stratum_streams = Vec::new();
         let mut stream_ids_str = Vec::new();
 
@@ -269,28 +363,25 @@ pub fn analyze_capture(
                 if has_bidirectional_stratum {
                     stratum_streams.push(sid.to_string());
                 }
-                if let Some((ref ep_a, ref ep_b)) = ev.endpoints {
-                    let key = sorted_pair(ep_a, ep_b);
-                    if let Some(pids) = owners.get(&key) {
-                        for p in pids {
-                            processes.insert(p.clone());
+                if recorded_processes.is_none() {
+                    if let Some((pair, window)) = ev.endpoints.as_ref().zip(ev.window) {
+                        let (first, last) = since.map_or(window, |start| (start.timestamp_micros(), i64::MAX));
+                        if let Some(candidates) = owners.get(pair) {
+                            for candidate in candidates {
+                                if candidate.first <= last && candidate.last >= first {
+                                    processes.insert(candidate.name.as_str());
+                                }
+                            }
                         }
                     }
                 }
             }
         }
 
-        let prediction = classify_j48_flow(
-            ackpush_ratio,
-            bpp,
-            ppf,
-            ppm,
-            request_ratio,
-            syn_ratio,
-            rst_ratio,
-            fin_ratio,
-            !stratum_streams.is_empty(),
-        );
+        let prediction = crate::traffic_model::predict([
+            ackpush_ratio as f64, bpp as f64, ppf as f64, ppm as f64,
+            request_ratio as f64, syn_ratio as f64, rst_ratio as f64, fin_ratio as f64,
+        ]);
 
         results.push(FlowTripletResult {
             src: src.to_string(),
@@ -311,48 +402,14 @@ pub fn analyze_capture(
             domains: domains.into_iter().collect::<Vec<_>>().join(", "),
             streams: stream_ids_str.join(", "),
             initiators: initiators.into_iter().collect::<Vec<_>>().join(", "),
-            processes: processes.into_iter().collect::<Vec<_>>().join(", "),
+            processes: recorded_processes.cloned()
+                .unwrap_or_else(|| processes.into_iter().collect::<Vec<_>>().join(", ")),
             stratum_streams: stratum_streams.join(", "),
         });
     }
 
     results.sort_by_key(|r| r.prediction != "miner");
     Ok(results)
-}
-
-/// Native Rust J48 decision tree classifier trained on the NESFIT (Veselý & Žádník)
-/// ClassBalancer J48 (-M 100) feature space:
-/// `(ackpush_ratio, bpp, ppf, ppm, request_ratio, syn_ratio, rst_ratio, fin_ratio)`
-pub fn classify_j48_flow(
-    ackpush_ratio: i64,
-    bpp: i64,
-    ppf: i64,
-    ppm: i64,
-    request_ratio: i64,
-    syn_ratio: i64,
-    rst_ratio: i64,
-    fin_ratio: i64,
-    has_stratum_dpi: bool,
-) -> &'static str {
-    if has_stratum_dpi {
-        return "miner";
-    }
-    // J48 tree decision rules on the 8 NESFIT mining traffic features:
-    // Mining Stratum streams exhibit small average packet sizes (bpp <= 220, typically 55..180 bytes),
-    // steady packet cadence (ppm >= 1 and ppm <= 120, or long-lived PSH+ACK streams),
-    // and multiple packets per flow (ppf >= 3).
-    if bpp <= 220 && ppf >= 3 {
-        if ackpush_ratio >= 50 && (1..=240).contains(&ppm) && bpp <= 190 {
-            return "miner";
-        }
-        if syn_ratio >= 50 && bpp <= 165 && ppf >= 5 && (1..=180).contains(&ppm) && rst_ratio <= 50 {
-            return "miner";
-        }
-        if request_ratio >= 50 && bpp >= 48 && bpp <= 175 && ppf >= 8 && fin_ratio <= 50 && ppm >= 1 && ppm <= 150 {
-            return "miner";
-        }
-    }
-    "notminer"
 }
 
 fn inspect_stratum_payload(payload: &[u8], sender: &str, ev: &mut StreamEvidence) {
@@ -474,7 +531,7 @@ fn extract_tls_sni(payload: &[u8]) -> Option<String> {
     None
 }
 
-fn sorted_pair(a: &str, b: &str) -> (String, String) {
+fn sorted_pair(a: &str, b: &str) -> SocketPair {
     if a <= b {
         (a.to_string(), b.to_string())
     } else {
@@ -482,12 +539,46 @@ fn sorted_pair(a: &str, b: &str) -> (String, String) {
     }
 }
 
+// Python and Rust serialize different process details. Only read the shared fields.
+#[derive(Deserialize)]
+struct SocketSnapshot {
+    timestamp: String,
+    #[serde(default)]
+    processes: Vec<SocketProcess>,
+    #[serde(default)]
+    connections: Vec<SocketSample>,
+}
+
+#[derive(Deserialize)]
+struct SocketProcess {
+    pid: u32,
+    name: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SocketSample {
+    pid: Option<u32>,
+    local_address: Option<String>,
+    remote_address: Option<String>,
+    timestamp: Option<String>,
+    #[serde(alias = "type")]
+    conn_type: Option<Value>,
+}
+
+struct SocketOwner {
+    first: i64,
+    last: i64,
+    name: String,
+}
+
 fn load_socket_owners(
     snapshots_path: Option<&Path>,
-    since: Option<DateTime<Local>>,
-) -> HashMap<(String, String), BTreeSet<String>> {
-    let mut owners: HashMap<(String, String), BTreeSet<String>> = HashMap::new();
-    let Some(path) = snapshots_path else {
+    first: Option<i64>,
+    last: i64,
+    pairs: &HashSet<&SocketPair>,
+) -> HashMap<SocketPair, Vec<SocketOwner>> {
+    let mut owners: HashMap<SocketPair, Vec<SocketOwner>> = HashMap::new();
+    let (Some(path), Some(first)) = (snapshots_path, first) else {
         return owners;
     };
     let Ok(file) = File::open(path) else {
@@ -496,31 +587,48 @@ fn load_socket_owners(
     let reader = BufReader::new(file);
     for line in reader.lines() {
         let Ok(text) = line else { continue };
-        let Ok(snap) = serde_json::from_str::<SystemSnapshot>(&text) else {
+        let Ok(snap) = serde_json::from_str::<SocketSnapshot>(text.trim_start_matches('\u{feff}')) else {
             continue;
         };
-        if let Some(since_dt) = since {
-            if let Ok(ts) = DateTime::parse_from_rfc3339(&snap.timestamp) {
-                if ts.with_timezone(&Local) < since_dt {
-                    continue;
-                }
-            }
-        }
-        let names: HashMap<u32, String> = snap
+        let names: HashMap<_, _> = snap
             .processes
             .iter()
-            .map(|p| (p.pid, p.name.clone()))
+            .filter_map(|p| p.name.as_deref().map(|name| (p.pid, name)))
             .collect();
         for conn in &snap.connections {
-            let Some(pid) = conn.pid else { continue };
-            let local = conn.local_address.as_deref().unwrap_or("");
-            let remote = conn.remote_address.as_deref().unwrap_or("");
+            let (Some(pid), Some(local), Some(remote)) = (
+                conn.pid, conn.local_address.as_deref(), conn.remote_address.as_deref(),
+            ) else { continue };
+            if conn.conn_type.as_ref().is_some_and(|kind| {
+                kind.as_i64() != Some(1) && !matches!(kind.as_str(), Some("1" | "SOCK_STREAM"))
+            }) {
+                continue;
+            }
             let key = sorted_pair(local, remote);
-            let proc_name = names.get(&pid).map(|s| s.as_str()).unwrap_or("?");
+            if !pairs.contains(&key) {
+                continue;
+            }
+            let timestamp = conn.timestamp.as_deref().unwrap_or(&snap.timestamp);
+            let Ok(observed) = DateTime::parse_from_rfc3339(timestamp) else { continue };
+            let observed_first = observed.timestamp_micros();
+            // Older Rust snapshots recorded socket times only to the nearest whole second.
+            let observed_last = if timestamp.contains('.') {
+                observed_first
+            } else {
+                observed_first.saturating_add(MICROS_PER_SECOND - 1)
+            };
+            if observed_first > last || observed_last < first {
+                continue;
+            }
+            let proc_name = names.get(&pid).copied().unwrap_or("?");
             owners
                 .entry(key)
                 .or_default()
-                .insert(format!("{} ({})", pid, proc_name));
+                .push(SocketOwner {
+                    first: observed_first,
+                    last: observed_last,
+                    name: format!("{pid} ({proc_name})"),
+                });
         }
     }
     owners

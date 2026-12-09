@@ -11,6 +11,8 @@ from dataclasses import dataclass
 from decimal import Decimal
 from traffic_forensics import FEATURES
 
+TCP_FILTER = "ip.proto#1 == 6 && tcp"
+
 
 @dataclass
 class Flow:
@@ -24,13 +26,15 @@ class Flow:
 def extract(capture):
     fields = "tcp.stream frame.time_epoch ip.src tcp.srcport ip.dst tcp.dstport ip.len tcp.flags"
     cmd = [shutil.which("tshark") or r"C:\Program Files\Wireshark\tshark.exe",
-           "-n", "-r", capture, "-Y", "ip && tcp", "-T", "fields", "-E", "occurrence=f"]
+           "-n", "-r", capture, "-Y", TCP_FILTER, "-T", "fields", "-E", "occurrence=f"]
     for field in fields.split():
         cmd.extend(["-e", field])
     flows = defaultdict(Flow)
     with subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True) as reader:
         for line in reader.stdout:
-            stream, ts, src, sport, dst, dport, size, flags = line.rstrip().split("\t")
+            stream, ts, src, sport, dst, dport, size, flags = line.rstrip("\r\n").split("\t")
+            if not all((stream, ts, src, sport, dst, dport, size, flags)):
+                continue
             flow = flows[stream, src, int(sport), dst, int(dport)]
             time = Decimal(ts)
             flow.first = min(flow.first, time)

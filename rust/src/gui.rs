@@ -14,7 +14,7 @@ use eframe::egui;
 use egui_extras::{Column, TableBuilder};
 
 use crate::collector::SystemCollector;
-use crate::live_capture::{annotate_pcapng, list_interfaces, local_host_capture_filter, sniff_live};
+use crate::live_capture::{annotate_pcapng, list_interfaces, sniff_live};
 use crate::models::{DetectionAlert, FlowTripletResult, LivePacketRow, MonitorStatus};
 use crate::rule_engine::{detect, DetectorState};
 use crate::threat_intel::ThreatIntelClient;
@@ -41,6 +41,7 @@ pub enum AppEvent {
         name: String,
         rows: Vec<FlowTripletResult>,
     },
+    SessionCaptureFinished,
     Stopped(String),
 }
 
@@ -87,6 +88,7 @@ pub struct DetectorGuiApp {
 
     alert_change_events: usize,
     process_rows: HashMap<(String, u32, u64), ProcessSummaryRow>,
+    process_sort: (usize, bool),
     selected_trace_alert: Option<DetectionAlert>,
 
     // On-demand Wireshark-like live traffic sniffer
@@ -96,7 +98,9 @@ pub struct DetectorGuiApp {
     traffic_packets: Vec<LivePacketRow>,
     traffic_total_count: usize,
     traffic_status: String,
-    pending_save_pcap: Option<(PathBuf, DateTime<Local>, usize)>,
+    pending_capture: Option<(PathBuf, DateTime<Local>)>,
+    capture_processing: bool,
+    closing: bool,
 
     // Offline / analyzed PCAP J48 results
     pcap_file_name: String,
@@ -108,6 +112,10 @@ pub struct DetectorGuiApp {
 impl DetectorGuiApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         configure_vietnamese_fonts(&cc.egui_ctx);
+        Self::initialize()
+    }
+
+    fn initialize() -> Self {
         let (tx, rx) = mpsc::channel();
         let tx_if = tx.clone();
         thread::spawn(move || {
@@ -129,6 +137,7 @@ impl DetectorGuiApp {
             log_line_index_by_identity: HashMap::new(),
             alert_change_events: 0,
             process_rows: HashMap::new(),
+            process_sort: (3, true),
             selected_trace_alert: None,
             traffic_window_open: false,
             traffic_running: false,
@@ -136,7 +145,9 @@ impl DetectorGuiApp {
             traffic_packets: Vec::new(),
             traffic_total_count: 0,
             traffic_status: "Chưa bắt gói.".to_string(),
-            pending_save_pcap: None,
+            pending_capture: None,
+            capture_processing: false,
+            closing: false,
             pcap_file_name: String::new(),
             pcap_rows: Vec::new(),
             selected_pcap_row: None,
@@ -204,17 +215,21 @@ impl DetectorGuiApp {
     }
 
     fn start_monitor(&mut self) {
-        if self.monitor_running {
+        if self.monitor_running || self.traffic_running || self.capture_processing {
             return;
         }
         let stop = Arc::new(AtomicBool::new(false));
+        if !self.start_traffic_sniff(Arc::clone(&stop)) {
+            return;
+        }
         self.monitor_stop = Some(Arc::clone(&stop));
         self.monitor_running = true;
         self.status_text = "Đang khởi động...".to_string();
 
         let tx = self.tx.clone();
         thread::spawn(move || {
-            run_monitor_loop(stop, tx);
+            run_monitor_loop(Arc::clone(&stop), tx);
+            stop.store(true, Ordering::Relaxed);
         });
     }
 
@@ -226,42 +241,35 @@ impl DetectorGuiApp {
     }
 
     fn toggle_traffic(&mut self) {
-        if self.traffic_running {
-            self.stop_traffic_sniff();
-        } else {
-            self.start_traffic_sniff();
-        }
+        self.traffic_window_open = !self.traffic_window_open;
     }
 
-    fn start_traffic_sniff(&mut self) {
+    fn start_traffic_sniff(&mut self, stop: Arc<AtomicBool>) -> bool {
         let Some((label, device)) = self.interfaces.get(self.selected_interface_idx).cloned()
         else {
             self.append_info_log("[SNIFF:ERR] Chưa tìm thấy card mạng khả dụng (kiểm tra Npcap/Wireshark).");
-            return;
+            return false;
         };
 
         self.traffic_packets.clear();
         self.traffic_total_count = 0;
-        self.traffic_window_open = true;
         self.traffic_running = true;
-
-        let stop = Arc::new(AtomicBool::new(false));
         self.traffic_stop = Some(Arc::clone(&stop));
 
         let temp_dir = PathBuf::from("data").join("pcaps");
         let _ = fs::create_dir_all(&temp_dir);
         let temp_pcap = temp_dir.join(
             Local::now()
-                .format("live_sniff_%Y%m%d_%H%M%S_%f.pcapng")
+                .format("session_%Y%m%d_%H%M%S_%f.pcapng")
                 .to_string(),
         );
 
-        let bpf = local_host_capture_filter(Some(&label));
-        self.traffic_status = format!("Đang bắt gói của máy trên {} [{}]… (0 gói)", label, bpf);
-        self.append_info_log(format!("[SNIFF:ON] interface='{}' filter='{}'", label, bpf));
+        self.traffic_status = format!("Đang bắt gói trên {}… (0 gói)", label);
+        self.append_info_log(format!("[SNIFF:ON] interface='{}'", label));
 
         let tx_pkt = self.tx.clone();
         let tx_done = self.tx.clone();
+        let stop_on_done = Arc::clone(&stop);
         thread::spawn(move || {
             sniff_live(
                 device,
@@ -272,6 +280,7 @@ impl DetectorGuiApp {
                     let _ = tx_pkt.send(AppEvent::TrafficPacket(pkt));
                 },
                 move |pcap_path, since, error| {
+                    stop_on_done.store(true, Ordering::Relaxed);
                     let _ = tx_done.send(AppEvent::TrafficDone {
                         pcap_path,
                         since,
@@ -280,12 +289,35 @@ impl DetectorGuiApp {
                 },
             );
         });
+        true
     }
 
-    fn stop_traffic_sniff(&mut self) {
-        if let Some(ref stop) = self.traffic_stop {
-            self.traffic_status = "Đang dừng bắt gói…".to_string();
-            stop.store(true, Ordering::Relaxed);
+    fn finish_session(&mut self) {
+        if self.monitor_running || self.traffic_running {
+            return;
+        }
+        if let Some((path, since)) = self.pending_capture.take() {
+            self.status_text = "Đang phân tích PCAPNG…".to_string();
+            self.capture_processing = true;
+            let tx = self.tx.clone();
+            thread::spawn(move || {
+                let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                let snapshots = PathBuf::from("data").join("system_events.jsonl");
+                match analyze_capture(&path, Some(&snapshots), Some(since)) {
+                    Ok(rows) => {
+                        if let Err(err) = annotate_pcapng(&path, &rows) {
+                            let _ = tx.send(AppEvent::Info(format!("[PCAP:ERR] {name}: {err}")));
+                        }
+                        let _ = tx.send(AppEvent::CaptureResult { name, rows });
+                    }
+                    Err(err) => {
+                        let _ = tx.send(AppEvent::Info(format!("[J48:ERR] {name}: {err}")));
+                    }
+                }
+                let _ = tx.send(AppEvent::SessionCaptureFinished);
+            });
+        } else if !self.capture_processing {
+            self.status_text = "Đã dừng".to_string();
         }
     }
 
@@ -304,8 +336,7 @@ impl DetectorGuiApp {
         self.pcap_status = format!("Đang phân tích {}…", file_name);
         let tx = self.tx.clone();
         thread::spawn(move || {
-            let snap_path = PathBuf::from("data").join("system_events.jsonl");
-            match analyze_capture(&path, Some(&snap_path), None) {
+            match analyze_capture(&path, None, None) {
                 Ok(rows) => {
                     let _ = tx.send(AppEvent::CaptureResult {
                         name: file_name,
@@ -320,7 +351,8 @@ impl DetectorGuiApp {
     }
 
     fn poll_events(&mut self) {
-        while let Ok(ev) = self.rx.try_recv() {
+        for _ in 0..400 {
+            let Ok(ev) = self.rx.try_recv() else { break };
             match ev {
                 AppEvent::Interfaces(ifs) => {
                     if let Some(pref_idx) = ifs
@@ -336,7 +368,9 @@ impl DetectorGuiApp {
                 }
                 AppEvent::Status(st) => {
                     if self.monitor_running {
+                    if self.monitor_stop.as_ref().is_some_and(|stop| !stop.load(Ordering::Relaxed)) {
                         self.status_text = "Đang giám sát".to_string();
+                    }
                     }
                     self.summary_text = format!(
                         "Máy: {}  |  Tiến trình: {}  |  Kết nối: {}  |  CPU toàn máy: {:.1}%  |  Cảnh báo: {}  |  Cập nhật: {}",
@@ -433,11 +467,10 @@ impl DetectorGuiApp {
                             .map(|m| m.len() > 0)
                             .unwrap_or(false);
                     if has_data {
-                        self.pending_save_pcap =
-                            Some((pcap_path, since, self.traffic_total_count));
-                    } else {
-                        let _ = fs::remove_file(pcap_path);
+                        self.append_info_log(format!("[PCAP:SAVED] {}", pcap_path.display()));
+                        self.pending_capture = Some((pcap_path, since));
                     }
+                    self.finish_session();
                 }
                 AppEvent::CaptureResult { name, rows } => {
                     let hits = rows.iter().filter(|r| r.prediction == "miner").count();
@@ -460,8 +493,12 @@ impl DetectorGuiApp {
                 AppEvent::Stopped(msg) => {
                     self.monitor_running = false;
                     self.monitor_stop = None;
-                    self.status_text = "Đã dừng".to_string();
                     self.append_info_log(msg);
+                    self.finish_session();
+                }
+                AppEvent::SessionCaptureFinished => {
+                    self.capture_processing = false;
+                    self.finish_session();
                 }
             }
         }
@@ -472,14 +509,18 @@ impl eframe::App for DetectorGuiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_events();
         ctx.request_repaint_after(Duration::from_millis(100));
+        let active_session = self.monitor_running || self.traffic_running || self.capture_processing;
+        if ctx.input(|input| input.viewport().close_requested()) && active_session {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.closing = true;
+            self.stop_monitor();
+        } else if self.closing && !active_session {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
 
         egui::TopBottomPanel::top("header_panel").show(ctx, |ui| {
             ui.add_space(6.0);
-            ui.heading(
-                egui::RichText::new("CryptoMinerDetector")
-                    .size(22.0)
-                    .strong(),
-            );
+            ui.heading(egui::RichText::new("CryptoMinerDetector").strong());
             ui.label("Giám sát hành vi tiến trình, CPU, GPU, kết nối mạng và phân tích luồng J48");
             ui.add_space(6.0);
             ui.horizontal(|ui| {
@@ -505,7 +546,6 @@ impl eframe::App for DetectorGuiApp {
         });
 
         self.render_traffic_window(ctx);
-        self.render_save_pcap_prompt(ctx);
         self.render_trace_modal(ctx);
     }
 }
@@ -531,7 +571,9 @@ impl DetectorGuiApp {
             });
 
             if ui
-                .add_enabled(!self.monitor_running, egui::Button::new("Bắt đầu giám sát"))
+                .add_enabled(!self.interfaces.is_empty() && !self.monitor_running
+                    && !self.traffic_running && !self.capture_processing,
+                    egui::Button::new("Bắt đầu giám sát"))
                 .clicked()
             {
                 self.start_monitor();
@@ -543,11 +585,7 @@ impl DetectorGuiApp {
                 self.stop_monitor();
             }
 
-            let traffic_btn_text = if self.traffic_running {
-                "Tắt Traffic"
-            } else {
-                "Hiện Traffic"
-            };
+            let traffic_btn_text = if self.traffic_window_open { "Ẩn Traffic" } else { "Hiện Traffic" };
             if ui
                 .add_enabled(!self.interfaces.is_empty(), egui::Button::new(traffic_btn_text))
                 .clicked()
@@ -578,7 +616,7 @@ impl DetectorGuiApp {
                 .stick_to_bottom(true)
                 .show(ui, |ui| {
                     for line in &self.admin_logs {
-                        ui.label(egui::RichText::new(&line.text).monospace().size(12.5));
+                        ui.add(egui::Label::new(egui::RichText::new(&line.text).monospace()).extend());
                     }
                 });
         });
@@ -608,42 +646,78 @@ impl DetectorGuiApp {
         });
         ui.add_space(6.0);
 
-        let mut rows_vec: Vec<ProcessSummaryRow> = self.process_rows.values().cloned().collect();
-        rows_vec.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.pid.cmp(&b.pid)));
+        let mut rows_vec: Vec<_> = self.process_rows.values().collect();
+        let (column, descending) = self.process_sort;
+        let rank = |severity: &str| match severity {
+            "HIGH" => 3,
+            "MEDIUM" => 2,
+            _ => 1,
+        };
+        rows_vec.sort_by(|a, b| {
+            let order = match column {
+                0 => a.process.to_lowercase().cmp(&b.process.to_lowercase()),
+                1 => a.pid.cmp(&b.pid),
+                2 => rank(&a.severity).cmp(&rank(&b.severity)),
+                3 => a.score.cmp(&b.score),
+                4 => a.count.cmp(&b.count),
+                5 => a.first_seen.cmp(&b.first_seen),
+                6 => a.last_seen.cmp(&b.last_seen),
+                _ => a.indicators.cmp(&b.indicators),
+            };
+            let order = if descending { order.reverse() } else { order };
+            order.then_with(|| a.pid.cmp(&b.pid)).then_with(|| a.first_seen.cmp(&b.first_seen))
+        });
+        let mut sort_request = None;
+        let row_height = ui.text_style_height(&egui::TextStyle::Body) + 10.0;
+        let header_height = ui.text_style_height(&egui::TextStyle::Button) + 12.0;
 
-        TableBuilder::new(ui)
-            .striped(true)
-            .resizable(true)
-            .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-            .column(Column::initial(145.0).at_least(90.0))
-            .column(Column::initial(65.0))
-            .column(Column::initial(95.0))
-            .column(Column::initial(95.0))
-            .column(Column::initial(65.0))
-            .column(Column::initial(140.0))
-            .column(Column::initial(140.0))
-            .column(Column::remainder().at_least(200.0))
-            .header(24.0, |mut header| {
-                for title in [
-                    "Tiến trình",
-                    "PID",
-                    "Mức cao nhất",
-                    "Điểm cao nhất",
-                    "Số lần",
-                    "Phát hiện đầu",
-                    "Gần nhất",
-                    "Dấu hiệu & Thao tác",
-                ] {
-                    header.col(|ui| {
-                        ui.strong(title);
-                    });
-                }
-            })
-            .body(|mut body| {
-                for row in &rows_vec {
-                    body.row(24.0, |mut tr| {
+        egui::ScrollArea::horizontal().show(ui, |ui| {
+            ui.set_min_width(ui.available_width().max(1140.0));
+            TableBuilder::new(ui)
+                .striped(true)
+                .resizable(true)
+                .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+                .column(Column::initial(160.0).at_least(105.0))
+                .column(Column::initial(65.0))
+                .column(Column::initial(120.0))
+                .column(Column::initial(135.0))
+                .column(Column::initial(75.0))
+                .column(Column::initial(160.0))
+                .column(Column::initial(160.0))
+                .column(Column::remainder().at_least(235.0))
+                .header(header_height, |mut header| {
+                    for (index, title) in [
+                        "Tiến trình",
+                        "PID",
+                        "Mức cao nhất",
+                        "Điểm cao nhất",
+                        "Số lần",
+                        "Phát hiện đầu",
+                        "Gần nhất",
+                        "Dấu hiệu & Thao tác",
+                    ].iter().enumerate() {
+                        header.col(|ui| {
+                            let marker = if index != column { "" } else if descending { " ↓" } else { " ↑" };
+                            if ui.button(format!("{title}{marker}")).clicked() {
+                                sort_request = Some((index, index == column && !descending));
+                            }
+                        });
+                    }
+                })
+                .body(|body| {
+                    body.rows(row_height, rows_vec.len(), |mut tr| {
+                        let row = rows_vec[tr.index()];
                         tr.col(|ui| {
-                            ui.label(&row.process);
+                            let action = ui.add(egui::Label::new(&row.process).sense(egui::Sense::click()));
+                            if action.double_clicked() {
+                                open_executable_folder(&row.latest_alert.executable_path);
+                            }
+                            action.context_menu(|ui| {
+                                if ui.button("Sao chép tên tiến trình").clicked() {
+                                    ui.ctx().copy_text(row.process.clone());
+                                    ui.close_menu();
+                                }
+                            });
                         });
                         tr.col(|ui| {
                             ui.label(row.pid.to_string());
@@ -675,8 +749,11 @@ impl DetectorGuiApp {
                             ui.label(inds.join(", "));
                         });
                     });
-                }
-            });
+                });
+        });
+        if let Some(sort) = sort_request {
+            self.process_sort = sort;
+        }
     }
 
     fn render_pcap_tab(&mut self, ui: &mut egui::Ui) {
@@ -690,7 +767,7 @@ impl DetectorGuiApp {
 
         egui::TopBottomPanel::bottom("pcap_details_panel")
             .resizable(true)
-            .default_height(145.0)
+            .default_height(180.0)
             .show_inside(ui, |ui| {
                 ui.strong("Chi tiết bộ ba & Bằng chứng TCP/Stratum:");
                 if let Some(idx) = self.selected_pcap_row {
@@ -738,33 +815,39 @@ impl DetectorGuiApp {
                             ),
                         ]
                         .join("\n");
-                        ui.label(egui::RichText::new(detail_text).monospace());
+                        egui::ScrollArea::both().show(ui, |ui| {
+                            ui.add(egui::Label::new(egui::RichText::new(detail_text).monospace()).extend());
+                        });
                     }
                 } else {
                     ui.label("Chọn một dòng bên trên để xem chi tiết đặc trưng J48 và bằng chứng.");
                 }
             });
 
+        let row_height = ui.text_style_height(&egui::TextStyle::Body) + 8.0;
         TableBuilder::new(ui)
             .striped(true)
             .resizable(true)
-            .column(Column::initial(180.0))
-            .column(Column::initial(180.0))
+            .column(Column::initial(150.0))
+            .column(Column::initial(150.0))
             .column(Column::initial(100.0))
-            .column(Column::remainder())
-            .header(24.0, |mut header| {
-                for title in ["IP nguồn", "IP đích", "Cổng đích", "Dự đoán J48"] {
+            .column(Column::initial(130.0))
+            .column(Column::remainder().at_least(160.0))
+            .header(row_height, |mut header| {
+                for title in ["IP nguồn", "IP đích", "Cổng đích", "Dự đoán J48", "PID / Tiến trình"] {
                     header.col(|ui| {
                         ui.strong(title);
                     });
                 }
             })
-            .body(|mut body| {
-                for (idx, row) in self.pcap_rows.iter().enumerate() {
-                    body.row(22.0, |mut tr| {
+            .body(|body| {
+                body.rows(row_height, self.pcap_rows.len(), |mut tr| {
+                        let idx = tr.index();
+                        let row = &self.pcap_rows[idx];
+                        let selected = self.selected_pcap_row == Some(idx);
                         tr.col(|ui| {
                             if ui
-                                .selectable_label(self.selected_pcap_row == Some(idx), &row.src)
+                                .selectable_label(selected, &row.src)
                                 .clicked()
                             {
                                 self.selected_pcap_row = Some(idx);
@@ -779,8 +862,17 @@ impl DetectorGuiApp {
                         tr.col(|ui| {
                             ui.label(&row.prediction);
                         });
-                    });
-                }
+                        tr.col(|ui| {
+                            let label = if row.processes.is_empty() {
+                                "Chưa đối chiếu được"
+                            } else {
+                                &row.processes
+                            };
+                            if ui.selectable_label(selected, label).on_hover_text(label).clicked() {
+                                self.selected_pcap_row = Some(idx);
+                            }
+                        });
+                });
             });
     }
 
@@ -793,29 +885,30 @@ impl DetectorGuiApp {
 
         egui::Window::new("Live Traffic Sniffer (Local Host Unicast)")
             .open(&mut open)
-            .default_size([920.0, 480.0])
+            .default_size([1000.0, 520.0])
             .resizable(true)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(&self.traffic_status);
-                    if self.traffic_running && ui.button("Dừng & Lưu PCAP…").clicked() {
+                    if self.traffic_running && ui.button("Dừng & Lưu PCAPNG").clicked() {
                         request_stop = true;
                     }
                 });
                 ui.separator();
 
+                let row_height = ui.text_style_height(&egui::TextStyle::Body) + 8.0;
                 TableBuilder::new(ui)
                     .striped(true)
                     .resizable(true)
                     .stick_to_bottom(true)
                     .column(Column::initial(60.0))
                     .column(Column::initial(80.0))
-                    .column(Column::initial(175.0))
-                    .column(Column::initial(175.0))
-                    .column(Column::initial(80.0))
+                    .column(Column::initial(195.0))
+                    .column(Column::initial(195.0))
+                    .column(Column::initial(90.0))
                     .column(Column::initial(70.0))
                     .column(Column::remainder().at_least(200.0))
-                    .header(22.0, |mut header| {
+                    .header(row_height, |mut header| {
                         for title in [
                             "No.",
                             "Time (s)",
@@ -830,9 +923,9 @@ impl DetectorGuiApp {
                             });
                         }
                     })
-                    .body(|mut body| {
-                        for pkt in &self.traffic_packets {
-                            body.row(20.0, |mut tr| {
+                    .body(|body| {
+                        body.rows(row_height, self.traffic_packets.len(), |mut tr| {
+                                let pkt = &self.traffic_packets[tr.index()];
                                 tr.col(|ui| {
                                     ui.label(pkt.no.to_string());
                                 });
@@ -854,82 +947,14 @@ impl DetectorGuiApp {
                                 tr.col(|ui| {
                                     ui.label(&pkt.info);
                                 });
-                            });
-                        }
+                        });
                     });
             });
 
-        if request_stop || (!open && self.traffic_running) {
-            self.stop_traffic_sniff();
+        if request_stop {
+            self.stop_monitor();
         }
         self.traffic_window_open = open;
-    }
-
-    fn render_save_pcap_prompt(&mut self, ctx: &egui::Context) {
-        let Some((temp_path, since, count)) = self.pending_save_pcap.clone() else {
-            return;
-        };
-
-        egui::Window::new("Lưu bản ghi PCAP")
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .show(ctx, |ui| {
-                ui.label(format!(
-                    "Đã bắt được {} gói tin từ máy hiện tại.\nBạn có muốn lưu file PCAP này không?",
-                    count
-                ));
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    if ui.button("Lưu file PCAP…").clicked() {
-                        self.pending_save_pcap = None;
-                        let default_name = Local::now()
-                            .format("traffic_%Y%m%d_%H%M%S.pcapng")
-                            .to_string();
-                        if let Some(dest) = rfd::FileDialog::new()
-                            .set_title("Lưu bản ghi PCAPNG")
-                            .set_file_name(&default_name)
-                            .add_filter("PCAPNG", &["pcapng", "pcap"])
-                            .save_file()
-                        {
-                            if fs::rename(&temp_path, &dest).is_err() {
-                                let _ = fs::copy(&temp_path, &dest);
-                                let _ = fs::remove_file(&temp_path);
-                            }
-                            self.append_info_log(format!("[PCAP:SAVED] {}", dest.display()));
-                            let tx = self.tx.clone();
-                            thread::spawn(move || {
-                                let snap_path = PathBuf::from("data").join("system_events.jsonl");
-                                let name = dest
-                                    .file_name()
-                                    .map(|n| n.to_string_lossy().into_owned())
-                                    .unwrap_or_else(|| "traffic.pcapng".to_string());
-                                match analyze_capture(&dest, Some(&snap_path), Some(since)) {
-                                    Ok(rows) => {
-                                        let _ = annotate_pcapng(&dest, &rows);
-                                        let _ = tx.send(AppEvent::CaptureResult { name, rows });
-                                    }
-                                    Err(err) => {
-                                        let _ = tx.send(AppEvent::Info(format!(
-                                            "[J48:SKIP] {}: {}",
-                                            name, err
-                                        )));
-                                    }
-                                }
-                            });
-                        } else {
-                            let _ = fs::remove_file(&temp_path);
-                            self.append_info_log("[PCAP:DISCARDED] Đã hủy lưu file.");
-                        }
-                    }
-
-                    if ui.button("Không lưu (Xóa)").clicked() {
-                        self.pending_save_pcap = None;
-                        let _ = fs::remove_file(&temp_path);
-                        self.append_info_log("[PCAP:DISCARDED] Không lưu file PCAP.");
-                    }
-                });
-            });
     }
 
     fn render_trace_modal(&mut self, ctx: &egui::Context) {
@@ -939,11 +964,11 @@ impl DetectorGuiApp {
         let mut open = true;
         egui::Window::new("Truy vết tại lần cảnh báo gần nhất")
             .open(&mut open)
-            .default_size([760.0, 380.0])
+            .default_size([880.0, 440.0])
             .show(ctx, |ui| {
                 let text = trace_text(&alert);
                 egui::ScrollArea::both().show(ui, |ui| {
-                    ui.label(egui::RichText::new(text).monospace().size(13.0));
+                    ui.add(egui::Label::new(egui::RichText::new(text).monospace()).extend());
                 });
             });
         if !open {
@@ -995,6 +1020,16 @@ fn configure_vietnamese_fonts(ctx: &egui::Context) {
     }
 
     ctx.set_fonts(fonts);
+    ctx.all_styles_mut(|style| {
+        use egui::{FontId, TextStyle};
+        style.text_styles.extend([
+            (TextStyle::Heading, FontId::proportional(26.0)),
+            (TextStyle::Body, FontId::proportional(16.0)),
+            (TextStyle::Button, FontId::proportional(16.0)),
+            (TextStyle::Small, FontId::proportional(14.0)),
+            (TextStyle::Monospace, FontId::monospace(15.0)),
+        ]);
+    });
 }
 
 fn open_executable_folder(exe_path: &str) {
@@ -1115,4 +1150,55 @@ pub fn run_monitor_loop(stop: Arc<AtomicBool>, tx: Sender<AppEvent>) {
     let _ = tx.send(AppEvent::Stopped(
         "[STOP] Đã dừng giám sát tiến trình.".to_string(),
     ));
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use std::io::Read;
+    use std::net::{TcpListener, TcpStream};
+
+    #[test]
+    #[ignore = "Requires Wireshark/Npcap and writes an opt-in loopback capture to data/pcaps"]
+    fn session_stops_both_workers_and_annotates_capture() {
+        let mut app = DetectorGuiApp::initialize();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while app.interfaces.is_empty() {
+            app.poll_events();
+            assert!(Instant::now() < deadline, "No capture interfaces");
+            thread::sleep(Duration::from_millis(30));
+        }
+        app.selected_interface_idx = app.interfaces.iter()
+            .position(|(name, _)| name == "Loopback").expect("Npcap loopback available");
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        app.start_monitor();
+        assert!(Arc::ptr_eq(app.monitor_stop.as_ref().unwrap(), app.traffic_stop.as_ref().unwrap()));
+
+        while app.traffic_total_count == 0 || app.summary_text == "Chưa có dữ liệu giám sát." {
+            client.write_all(&[0; 1024]).unwrap();
+            server.read_exact(&mut [0; 1024]).unwrap();
+            app.poll_events();
+            assert!(app.traffic_running, "Capture stopped before producing traffic");
+            assert!(Instant::now() < deadline, "No packets or process samples");
+            thread::sleep(Duration::from_millis(60));
+        }
+        app.stop_monitor();
+        while app.monitor_running || app.traffic_running || app.capture_processing {
+            app.poll_events();
+            assert!(Instant::now() < deadline, "Session did not stop");
+            thread::sleep(Duration::from_millis(30));
+        }
+        assert!(!app.pcap_rows.is_empty(), "No PCAP features collected");
+        assert!(!app.admin_logs.iter().any(|line| line.text.contains("[SNIFF:ERR]")));
+        let pid = format!("{} (", std::process::id());
+        assert!(app.pcap_rows.iter().any(|row| row.processes.contains(&pid)));
+        let path = PathBuf::from("data").join("pcaps").join(&app.pcap_file_name);
+        let bytes = fs::read(&path).unwrap();
+        let marker = crate::traffic_forensics::CAPTURE_COMMENT.as_bytes();
+        assert!(bytes.windows(marker.len()).any(|part| part == marker));
+        let reopened = analyze_capture(&path, None, None).expect("The finalized file can be reopened");
+        assert!(reopened.iter().any(|row| row.processes.contains(&pid)), "Missing saved PID");
+    }
 }

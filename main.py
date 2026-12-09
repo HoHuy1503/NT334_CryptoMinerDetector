@@ -216,6 +216,9 @@ def main(stop_event=None, event_callback=None):
         elif kind in {"info", "stopped", "error"}:
             print(payload)
 
+    for state in (CPU_STREAKS, IDLE_CPU_STREAKS, GPU_STREAKS, CONNECTION_STREAKS, CPU_TOTALS):
+        state.clear()
+    SESSION.update(dict.fromkeys(SESSION, 0))
     os.makedirs(OUTPUT_DIR, exist_ok=True)
     emit(
         "info",

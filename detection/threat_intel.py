@@ -115,10 +115,8 @@ class ThreatIntelClient:
         if not any(item.get("rule_id") == "THREAT_INTEL_HASH_MATCH" for item in indicators):
             indicators.append({
                 "rule_id": "THREAT_INTEL_HASH_MATCH",
-                "points": 60,
+                "points": 0,
                 "details": {**{key: result.get(key) for key in ("sha256", "signature", "first_seen", "file_type")}, "note": "MalwareBazaar reports known malware reputation; this does not by itself prove crypto-mining activity."},
             })
         enriched["indicators"] = indicators
-        enriched["score"] = min(100, int(alert.get("score", 0)) + 60)
-        enriched["severity"] = "high"
         return enriched

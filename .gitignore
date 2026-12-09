@@ -12,3 +12,12 @@ __pycache__/
 venv/
 weka-data/
 weka-jars/
+
+# Local coursework and workspace files
+/Bao_cao*.md
+/Kich_ban*.md
+/outputs/
+/sources/
+/work/
+.env
+.env.local

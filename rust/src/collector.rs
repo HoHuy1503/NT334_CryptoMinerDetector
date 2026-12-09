@@ -10,7 +10,7 @@ use crate::models::{ConnectionRecord, ProcessRecord, SystemSnapshot};
 use crate::rule_engine::extract_command_line_indicators;
 
 pub fn get_timestamp() -> String {
-    Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false)
+    Local::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, false)
 }
 
 #[derive(Debug, Clone)]

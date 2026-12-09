@@ -19,6 +19,7 @@ except ImportError:
     psutil = None
 
 from pcap_panel import EVIDENCE, FIELDS, ROOT, analyze
+from traffic_evidence import CAPTURE_COMMENT
 
 DUMPCAP = shutil.which("dumpcap") or r"C:\Program Files\Wireshark\dumpcap.exe"
 TSHARK = shutil.which("tshark") or r"C:\Program Files\Wireshark\tshark.exe"
@@ -26,6 +27,8 @@ TSHARK = shutil.which("tshark") or r"C:\Program Files\Wireshark\tshark.exe"
 
 def local_host_capture_filter(adapter_label=None):
     """Build a BPF capture filter that only captures unicast traffic of this machine."""
+    if adapter_label and adapter_label.casefold() in {"loopback", "lo"}:
+        return "host 127.0.0.1 or host ::1"
     ips = set()
     if psutil is not None:
         try:
@@ -67,7 +70,7 @@ def local_host_capture_filter(adapter_label=None):
 def interfaces():
     result = subprocess.run([DUMPCAP, "-D"], capture_output=True, text=True,
                             errors="replace", timeout=10, check=True,
-                            creationflags=subprocess.CREATE_NO_WINDOW)
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     return [line.split(". ", 1)[1] for line in result.stdout.splitlines() if ". " in line]
 
 
@@ -103,15 +106,26 @@ def record(interface, path, stop):
 
 
 def helper(interface, path):
-    signal.signal(signal.SIGBREAK, lambda *_: None)
     bpf = local_host_capture_filter()
-    proc = subprocess.Popen([DUMPCAP, "-q", "-p", "-f", bpf, "-i", interface, "-w", path],
-                            stdin=subprocess.DEVNULL)
+    return capture_helper([DUMPCAP, "-q", "-p", "-f", bpf, "-i", interface, "-w", path])
+
+
+def capture_helper(cmd):
+    # The hidden console belongs to the helper and Wireshark's capture processes.
+    signal.signal(signal.SIGBREAK, lambda *_: None)
+    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL)
+
     def stop_on_eof():
         sys.stdin.buffer.read()
         if proc.poll() is None:
             import ctypes
             ctypes.windll.kernel32.GenerateConsoleCtrlEvent(1, 0)
+            try:
+                proc.wait(timeout=8)
+            except subprocess.TimeoutExpired:
+                print("Công cụ bắt gói không phản hồi khi dừng.", file=sys.stderr)
+                proc.kill()
+
     threading.Thread(target=stop_on_eof, daemon=True).start()
     return proc.wait()
 
@@ -137,7 +151,7 @@ def annotate(path, rows):
             writer.writerows(rows)
             comments = bytearray()
             chunk = bytearray()
-            for line in ("CryptoMinerDetector J48\n" + buf.getvalue()).splitlines(True):
+            for line in (CAPTURE_COMMENT + buf.getvalue()).splitlines(True):
                 data = line.encode()
                 if len(chunk) + len(data) > 60000:
                     comments.extend(struct.pack(order + "HH", 1, len(chunk)) + chunk + bytes(-len(chunk)%4))
@@ -198,32 +212,45 @@ def sniff_live(interface, pcap_path, stop, on_packet, on_done, adapter_label=Non
         "-e", "frame.len",
         "-e", "_ws.col.Info",
     ]
-    startup = subprocess.STARTUPINFO()
-    startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
     proc = None
     error_message = None
     try:
+        options = {}
+        if os.name == "nt":
+            startup = subprocess.STARTUPINFO()
+            startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            options.update(startupinfo=startup, creationflags=subprocess.CREATE_NEW_CONSOLE)
+            cmd = [sys.executable, __file__, "--capture-helper", *cmd]
         proc = subprocess.Popen(
             cmd,
-            stdin=subprocess.DEVNULL,
+            stdin=subprocess.PIPE if os.name == "nt" else subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
             encoding="utf-8",
             errors="replace",
-            startupinfo=startup,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            **options,
         )
 
         def watch_stop():
             stop.wait()
-            if proc.poll() is None:
-                proc.terminate()
+            if proc.poll() is not None:
+                return
+            if proc.stdin is not None:
+                proc.stdin.close()
+            else:
+                proc.send_signal(signal.SIGINT)
 
+        stderr = []
+        def read_errors():
+            stderr.append(proc.stderr.read())
+
+        error_reader = threading.Thread(target=read_errors, daemon=True)
+        error_reader.start()
         threading.Thread(target=watch_stop, daemon=True).start()
         for line in proc.stdout:
             if stop.is_set():
-                break
+                continue
             parts = line.rstrip("\r\n").split("\t")
             if len(parts) < 13:
                 parts.extend([""] * (13 - len(parts)))
@@ -240,8 +267,9 @@ def sniff_live(interface, pcap_path, stop, on_packet, on_done, adapter_label=Non
                 t_fmt = rel_time or "0.0000"
             on_packet((no or "?", t_fmt, src, dst, proto or "RAW", length or "0", info or ""))
         proc.wait(timeout=3)
+        error_reader.join()
         if proc.returncode and not stop.is_set():
-            err = proc.stderr.read().strip() if proc.stderr else ""
+            err = "".join(stderr).strip()
             error_message = err[-500:] or f"TShark dừng với mã {proc.returncode}"
     except Exception as exc:
         error_message = str(exc)
@@ -252,4 +280,6 @@ def sniff_live(interface, pcap_path, stop, on_packet, on_done, adapter_label=Non
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--capture-helper"]:
+        sys.exit(capture_helper(sys.argv[2:]))
     sys.exit(helper(*sys.argv[1:]))
