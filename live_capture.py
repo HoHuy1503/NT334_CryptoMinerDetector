@@ -92,12 +92,11 @@ def interface_names(entries):
 
 
 def record(interface, path, stop):
-    # The helper owns a separate hidden console so Ctrl+Break reaches dumpcap only there.
-    startup = subprocess.STARTUPINFO()
-    startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    # CREATE_NO_WINDOW allocates an isolated headless console with no visible window
+    # so Ctrl+Break stops dumpcap cleanly without flashing a console or affecting the UI.
     with subprocess.Popen([sys.executable, __file__, interface, str(path)],
-                          stdin=subprocess.PIPE, stderr=subprocess.PIPE, startupinfo=startup,
-                          creationflags=subprocess.CREATE_NEW_CONSOLE) as helper:
+                          stdin=subprocess.PIPE, stderr=subprocess.PIPE,
+                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as helper:
         while helper.poll() is None and not stop.wait(0.2):
             pass
         _, error = helper.communicate()
@@ -217,9 +216,7 @@ def sniff_live(interface, pcap_path, stop, on_packet, on_done, adapter_label=Non
     try:
         options = {}
         if os.name == "nt":
-            startup = subprocess.STARTUPINFO()
-            startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-            options.update(startupinfo=startup, creationflags=subprocess.CREATE_NEW_CONSOLE)
+            options.update(creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             cmd = [sys.executable, __file__, "--capture-helper", *cmd]
         proc = subprocess.Popen(
             cmd,

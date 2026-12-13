@@ -106,7 +106,8 @@ def enrich(capture, rows, snapshots=None, since=None, recorded=None):
     hosts, initiators, methods, endpoints = {}, {}, {}, {}
     windows = {}
     with subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True, encoding="utf-8",
-                          errors="replace") as proc:
+                          errors="replace",
+                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as proc:
         for line in proc.stdout:
             stream, src, sport, dst, dport, syn, ack, sni, host, payload, timestamp = line.rstrip("\r\n").split("\t")
             if not all((stream, src, sport, dst, dport)):

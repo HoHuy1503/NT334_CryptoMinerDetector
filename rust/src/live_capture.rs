@@ -134,7 +134,7 @@ fn is_usable_local_unicast(addr: &IpAddr) -> bool {
 #[cfg(windows)]
 fn capture_command(args: &[&str]) -> std::io::Result<Command> {
     use std::os::windows::process::CommandExt;
-    use windows_sys::Win32::System::Threading::CREATE_NEW_CONSOLE;
+    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
     let exe = std::env::current_exe()?;
     #[cfg(test)]
@@ -144,7 +144,7 @@ fn capture_command(args: &[&str]) -> std::io::Result<Command> {
         .ok_or_else(|| std::io::Error::other("Build the executable before running the live test"))?;
     let mut command = Command::new(exe);
     command.arg("--capture-helper").args(args)
-        .stdin(Stdio::piped()).creation_flags(CREATE_NEW_CONSOLE);
+        .stdin(Stdio::piped()).creation_flags(CREATE_NO_WINDOW);
     Ok(command)
 }
 
@@ -176,7 +176,10 @@ pub(crate) fn capture_helper(args: &[String]) -> std::io::Result<()> {
         if GetConsoleProcessList(&mut console_pid, 1) != 1 || console_pid != std::process::id() {
             return Err(io::Error::other("Tiến trình bắt gói cần console riêng"));
         }
-        ShowWindow(GetConsoleWindow(), SW_HIDE);
+        let hwnd = GetConsoleWindow();
+        if !hwnd.is_null() {
+            ShowWindow(hwnd, SW_HIDE);
+        }
         if SetConsoleCtrlHandler(Some(handle_break), 1) == 0 {
             return Err(io::Error::last_os_error());
         }

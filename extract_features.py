@@ -30,7 +30,10 @@ def extract(capture):
     for field in fields.split():
         cmd.extend(["-e", field])
     flows = defaultdict(Flow)
-    with subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True) as reader:
+    with subprocess.Popen(
+        cmd, stdout=subprocess.PIPE, text=True,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    ) as reader:
         for line in reader.stdout:
             stream, ts, src, sport, dst, dport, size, flags = line.rstrip("\r\n").split("\t")
             if not all((stream, ts, src, sport, dst, dport, size, flags)):

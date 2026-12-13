@@ -20,7 +20,8 @@ def run(args, tmp):
         model = tmp / "trained.model"
         subprocess.run(command + ["-t", str(arff), "-no-cv", "-d", str(model),
                        "-F", "weka.filters.supervised.instance.ClassBalancer",
-                       "-W", "weka.classifiers.trees.J48", "--", "-M", "100"], check=True)
+                       "-W", "weka.classifiers.trees.J48", "--", "-M", "100"], check=True,
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         model.replace(args.model)
         return
     with args.source.open(encoding="utf-8-sig", newline="") as source:
@@ -40,7 +41,8 @@ def run(args, tmp):
                 raise ValueError("Invalid numeric feature")
             out.write(",".join(values) + ",?\n")
     result = subprocess.check_output(command + ["-l", str(args.model), "-T", str(arff),
-                                     "-p", "0"], text=True)
+                                     "-p", "0"], text=True,
+                                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     labels = re.findall(r"^\s*(\d+)\s+\S+\s+\d+:(miner|notminer)\s", result, re.M)
     if [int(index) for index, _ in labels] != list(range(1, len(rows) + 1)):
         raise ValueError("Weka predictions do not match input rows")

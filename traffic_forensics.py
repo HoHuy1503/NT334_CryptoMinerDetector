@@ -47,7 +47,8 @@ def main():
                         "weka.classifiers.meta.FilteredClassifier", "-t", str(data),
                         "-x", "5", "-s", "1", "-v",
                         "-F", "weka.filters.supervised.instance.ClassBalancer",
-                        "-W", "weka.classifiers.trees.J48", "--", "-M", "100"], check=True)
+                        "-W", "weka.classifiers.trees.J48", "--", "-M", "100"], check=True,
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
 
 
 if __name__ == "__main__":

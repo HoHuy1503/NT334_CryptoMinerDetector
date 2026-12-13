@@ -142,6 +142,22 @@ fn predict_features(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn run_gui() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Console::{GetConsoleProcessList, GetConsoleWindow};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
+        unsafe {
+            let mut console_pid = 0;
+            if GetConsoleProcessList(&mut console_pid, 1) == 1
+                && console_pid == std::process::id()
+            {
+                let hwnd = GetConsoleWindow();
+                if !hwnd.is_null() {
+                    ShowWindow(hwnd, SW_HIDE);
+                }
+            }
+        }
+    }
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_inner_size([1260.0, 760.0])
